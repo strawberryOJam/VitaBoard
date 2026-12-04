@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon.png" alt="VitaBoard Icon" width="96" height="96" />
   <h1>VitaBoard</h1>
   <p>
-    <strong>原生开源的 macOS 启动台（Launchpad）替代应用 —— 3D 玻璃气泡图标、实时丝绸波浪背景、连贯启动动画与 120Hz 原生流畅体验。</strong>
+    <strong>原生开源的 macOS 启动台（Launchpad）替代应用仿PSVita —— 3D 玻璃气泡图标、实时丝绸波浪背景、连贯启动动画与 120Hz 原生流畅体验。</strong>
   </p>
   <p>
     <b>简体中文</b> · <a href="README.en.md">English</a>
