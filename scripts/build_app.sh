@@ -85,7 +85,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleShortVersionString</key>
     <string>1.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>1.0.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -100,7 +100,28 @@ PLIST
 
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 
-echo "==> Ad-hoc code signing VitaBoard.app..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+# Resolve signing identity: explicit SIGN_IDENTITY > Developer ID Application > Apple Development > ad-hoc (-)
+if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+  DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F\" '/Developer ID Application:/ {print $2; exit}')"
+  APPLE_DEV="$(security find-identity -v -p codesigning 2>/dev/null | awk -F\" '/Apple Development:/ {print $2; exit}')"
+  if [[ -n "$DEV_ID" ]]; then
+    SIGN_IDENTITY="$DEV_ID"
+  elif [[ -n "$APPLE_DEV" ]]; then
+    SIGN_IDENTITY="$APPLE_DEV"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
+
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "==> Ad-hoc code signing VitaBoard.app..."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+else
+  echo "==> Code signing VitaBoard.app with: $SIGN_IDENTITY (Hardened Runtime + Timestamp)..."
+  codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+fi
+
+echo "==> Verifying code signature..."
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
 echo "==> Done! App bundle ready at: $APP_BUNDLE"
