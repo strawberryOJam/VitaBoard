@@ -2,8 +2,27 @@ import AppKit
 import SwiftUI
 
 @MainActor
+private final class SettingsWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        close()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
+            close()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+@MainActor
 public final class SettingsWindowController {
-    private let panel: NSPanel
+    private let window: SettingsWindow
     private let settings: VitaSettings
 
     public init(
@@ -24,50 +43,61 @@ public final class SettingsWindowController {
         )
 
         let hosting = NSHostingView(rootView: rootView)
+        hosting.safeAreaRegions = []
         hosting.frame = CGRect(x: 0, y: 0, width: 676, height: 596)
 
-        let panel = NSPanel(
+        let window = SettingsWindow(
             contentRect: CGRect(x: 0, y: 0, width: 676, height: 596),
             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        panel.title = settings.l10n.settingsWindowTitle
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
-        panel.isMovableByWindowBackground = true
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        // Float cleanly ABOVE the fullscreen VitaBoard Launchpad so every change previews live!
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = hosting
-        panel.center()
-        self.panel = panel
+        window.title = settings.l10n.settingsWindowTitle
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.level = .normal
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.contentView = hosting
+        window.center()
+        self.window = window
     }
 
     public var isVisible: Bool {
-        panel.isVisible
+        window.isVisible
+    }
+
+    internal var underlyingWindow: NSWindow {
+        window
     }
 
     public func refreshLocalizedTitle() {
-        panel.title = settings.l10n.settingsWindowTitle
+        window.title = settings.l10n.settingsWindowTitle
     }
 
-    public func show() {
+    public func setFloatingAboveLaunchpad(_ aboveLaunchpad: Bool) {
+        window.level = aboveLaunchpad
+            ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
+            : .normal
+    }
+
+    public func show(aboveLaunchpad: Bool = false) {
         refreshLocalizedTitle()
+        setFloatingAboveLaunchpad(aboveLaunchpad)
         NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
     }
 
-    public func toggle() {
-        if panel.isVisible {
-            panel.orderOut(nil)
+    public func close() {
+        window.performClose(nil)
+    }
+
+    public func toggle(aboveLaunchpad: Bool = false) {
+        if window.isVisible {
+            window.orderOut(nil)
         } else {
-            show()
+            show(aboveLaunchpad: aboveLaunchpad)
         }
     }
 }
@@ -136,6 +166,7 @@ public struct VitaBoardSettingsView: View {
                 .background(VisualEffectView(material: .windowBackground, blendingMode: .behindWindow))
         }
         .frame(width: 676, height: 596)
+        .ignoresSafeArea(.all, edges: .top)
         .onChange(of: settings.data.developerModeEnabled) { _, enabled in
             if !enabled && selectedSection == .developer {
                 withAnimation(.easeInOut(duration: 0.18)) {

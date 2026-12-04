@@ -34,6 +34,8 @@ public struct BubbleRenderState: Sendable {
 public enum LaunchAnimationPhase: Equatable, Sendable {
     case idle
     case spinning(elapsed: Double, duration: Double)
+    case waitingSpin(elapsed: Double, angle: Double, angularVelocity: Double, nextPulseAt: Double)
+    case settlingSpin(elapsed: Double, duration: Double, startAngle: Double, targetAngle: Double)
     case windUp(elapsed: Double, duration: Double)
     case flyOut(elapsed: Double, duration: Double)
     case fadingOutBackground(elapsed: Double, duration: Double)
@@ -45,6 +47,10 @@ public struct LaunchAnimationState: Sendable {
     public let appID: String
     public let startCenter: CGPoint
     public var phase: LaunchAnimationPhase
+    public var isTargetAppReady: Bool
+    public var usesReadinessSync: Bool
+    public var spinAngle: Double
+    public var spinAngularVel: Double
     public var bgFadeElapsed: Double
     public var bgFadeStarted: Bool
     public var playedFlyOutSound: Bool
@@ -140,6 +146,8 @@ public final class VitaPhysicsEngine {
     // Callbacks
     public var onOrderChanged: (([AppEntry]) -> Void)?
     public var onLaunchApp: ((AppEntry) -> Void)?
+    public var onFocusLaunchedApp: (() -> Void)?
+    public var onCancelLaunchWait: (() -> Void)?
     public var onDismissComplete: (() -> Void)?
     public var onSoundEvent: ((VitaSoundEngine.Effect) -> Void)?
 
@@ -318,8 +326,17 @@ public final class VitaPhysicsEngine {
 
     /// Silky mirror-choreography exit: snapshots live bubble transforms so dismissing from steady-state,
     /// mid-scroll, or mid-open glides radially outward toward the foreground camera with zero jump!
+    /// Also allows cancelling via Esc if a cold-booting app is still in `.waitingSpin`.
     public func beginDismiss() {
-        guard !isDismissing && launchState == nil else { return }
+        guard !isDismissing else { return }
+        if let launch = launchState {
+            if case .waitingSpin = launch.phase {
+                launchState = nil
+                onCancelLaunchWait?()
+            } else {
+                return
+            }
+        }
         isOpening = false
         isDismissing = true
         dismissedViaLaunch = false
@@ -654,12 +671,17 @@ public final class VitaPhysicsEngine {
         let speed = max(0.20, settings.openSpeed)
         let spins = max(0, settings.openSpins)
         let spinDuration = (0.36 + 0.25 * Double(max(1, spins))) / speed
+        let initialSpinVel = (Double(max(1, spins)) * Double.pi * 2.0 / max(0.12, spinDuration)) * 1.45
 
         launchState = LaunchAnimationState(
             appIndex: appIndex,
             appID: app.id,
             startCenter: startCenter,
             phase: .spinning(elapsed: 0.0, duration: spinDuration),
+            isTargetAppReady: true,
+            usesReadinessSync: false,
+            spinAngle: 0.0,
+            spinAngularVel: initialSpinVel,
             bgFadeElapsed: 0.0,
             bgFadeStarted: false,
             playedFlyOutSound: false
@@ -675,6 +697,28 @@ public final class VitaPhysicsEngine {
 
         onSoundEvent?(.bubbleLaunch)
         onLaunchApp?(app)
+    }
+
+    /// Tells the launch state machine to keep spinning seamlessly at screen center until
+    /// `markLaunchedAppReady(appID:)` is called (used for real macOS cold-launching apps).
+    public func beginWaitingForLaunchedApp(appID: String) {
+        guard var launch = launchState, launch.appID == appID else { return }
+        launch.isTargetAppReady = false
+        launch.usesReadinessSync = true
+        // Use a brisk arc-to-center duration (~0.45s at default speed) so already-running apps
+        // transition smoothly into the velocity-matched final turn with zero total latency penalty.
+        if case .spinning(let elapsed, let duration) = launch.phase {
+            launch.phase = .spinning(elapsed: elapsed, duration: min(duration, max(0.34, duration * 0.72)))
+        }
+        launchState = launch
+    }
+
+    /// Signals that the launched application's window is now painted behind the silk wave,
+    /// triggering a C1-smooth revolution alignment into wind-up and fly-out.
+    public func markLaunchedAppReady(appID: String) {
+        guard var launch = launchState, launch.appID == appID else { return }
+        launch.isTargetAppReady = true
+        launchState = launch
     }
 
     public func forceLaunchPreview(
@@ -693,6 +737,10 @@ public final class VitaPhysicsEngine {
             appID: apps[appIndex].id,
             startCenter: geom.position,
             phase: phase,
+            isTargetAppReady: true,
+            usesReadinessSync: false,
+            spinAngle: 0.0,
+            spinAngularVel: 0.0,
             bgFadeElapsed: 0,
             bgFadeStarted: bgAlpha < 1.0,
             playedFlyOutSound: true
@@ -826,33 +874,143 @@ public final class VitaPhysicsEngine {
             }
         }
 
-        // 3. Advance 4-phase app launch state machine
+        // 3. Advance 4-phase (+ seamless wait-until-app-ready) app launch state machine
         if var launch = launchState {
             let speed = max(0.20, settings.openSpeed)
             let bgFadeDur = max(0.14, settings.backgroundFadeDuration)
+            let twoPi = Double.pi * 2.0
+            let cruiseAngularVel = twoPi * (1.45 * min(1.35, max(0.75, speed * 0.85)))
 
             switch launch.phase {
             case .idle:
                 break
             case .spinning(let elapsed, let duration):
                 let next = elapsed + dt
+                let safeDur = max(0.001, duration)
+                let spins = Double(max(0, settings.openSpins))
+
+                if launch.usesReadinessSync {
+                    // Always integrate angular velocity continuously (zero angle jump regardless of
+                    // exact millisecond when target app reports ready!).
+                    launch.spinAngularVel += (cruiseAngularVel - launch.spinAngularVel) * min(1.0, dt * 4.2)
+                    launch.spinAngle += launch.spinAngularVel * dt
+                } else {
+                    let p = clamp(next / safeDur, 0.0, 1.0)
+                    let prevP = clamp(elapsed / safeDur, 0.0, 1.0)
+                    let prevAngle = spins * twoPi * (1.0 - pow(1.0 - prevP, 2.15))
+                    let nextAngle = spins * twoPi * (1.0 - pow(1.0 - p, 2.15))
+                    launch.spinAngle = nextAngle
+                    launch.spinAngularVel = (nextAngle - prevAngle) / max(1.0 / 240.0, dt)
+                }
+
                 if next >= duration {
+                    if !launch.usesReadinessSync {
+                        if settings.windUpBeforeFlyOut > 0.01 {
+                            launch.phase = .windUp(elapsed: 0.0, duration: 0.25 / speed)
+                        } else {
+                            launch.phase = .flyOut(elapsed: 0.0, duration: 0.40 / speed)
+                            onFocusLaunchedApp?()
+                            if !launch.playedFlyOutSound {
+                                launch.playedFlyOutSound = true
+                                onSoundEvent?(.flyOutWhoosh)
+                            }
+                        }
+                    } else if launch.isTargetAppReady {
+                        // Already-ready app: smoothly decelerate through final revolution to exact 0° front face
+                        let minTotalAngle = max(spins * twoPi, launch.spinAngle + twoPi * 0.36)
+                        let targetAngle = ceil(minTotalAngle / twoPi) * twoPi
+                        let deltaAngle = max(twoPi * 0.28, targetAngle - launch.spinAngle)
+                        let settleDur = clamp((2.0 * deltaAngle) / max(3.5, launch.spinAngularVel), 0.22, 0.44)
+                        launch.phase = .settlingSpin(
+                            elapsed: 0.0,
+                            duration: settleDur,
+                            startAngle: launch.spinAngle,
+                            targetAngle: targetAngle
+                        )
+                    } else {
+                        // Target app still booting: seamlessly hold continuous spin at screen center!
+                        launch.phase = .waitingSpin(
+                            elapsed: 0.0,
+                            angle: launch.spinAngle,
+                            angularVelocity: max(cruiseAngularVel * 0.75, launch.spinAngularVel),
+                            nextPulseAt: 0.95
+                        )
+                    }
+                } else {
+                    launch.phase = .spinning(elapsed: next, duration: duration)
+                }
+
+            case .waitingSpin(let elapsed, let angle, let angularVelocity, let nextPulseAt):
+                let nextElapsed = elapsed + dt
+                let smoothVel = angularVelocity + (cruiseAngularVel - angularVelocity) * min(1.0, dt * 3.5)
+                let nextAngle = angle + smoothVel * dt
+                launch.spinAngle = nextAngle
+                launch.spinAngularVel = smoothVel
+
+                var updatedPulseAt = nextPulseAt
+                if nextElapsed >= nextPulseAt {
+                    updatedPulseAt = nextElapsed + 1.05
+                    spawnRipple(
+                        at: CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5),
+                        startRadius: metrics.bubbleRadius * 0.95,
+                        endRadius: metrics.bubbleRadius * 3.1,
+                        duration: 0.85,
+                        intensity: 0.48
+                    )
+                }
+
+                // Finish spinning as soon as target app window is ready (or safety cap 6.5s reached)
+                if launch.isTargetAppReady || nextElapsed >= 6.5 {
+                    let targetAngle = ceil((nextAngle + twoPi * 0.36) / twoPi) * twoPi
+                    let deltaAngle = max(twoPi * 0.25, targetAngle - nextAngle)
+                    // Velocity-matched quadratic ease-out duration: v0 = 2 * deltaAngle / dur
+                    let settleDur = clamp((2.0 * deltaAngle) / max(3.5, smoothVel), 0.22, 0.44)
+                    launch.phase = .settlingSpin(
+                        elapsed: 0.0,
+                        duration: settleDur,
+                        startAngle: nextAngle,
+                        targetAngle: targetAngle
+                    )
+                } else {
+                    launch.phase = .waitingSpin(
+                        elapsed: nextElapsed,
+                        angle: nextAngle,
+                        angularVelocity: smoothVel,
+                        nextPulseAt: updatedPulseAt
+                    )
+                }
+
+            case .settlingSpin(let elapsed, let duration, let startAngle, let targetAngle):
+                let next = elapsed + dt
+                let p = clamp(next / max(0.001, duration), 0.0, 1.0)
+                let ease = 1.0 - (1.0 - p) * (1.0 - p)
+                launch.spinAngle = startAngle + (targetAngle - startAngle) * ease
+                if next >= duration {
+                    launch.spinAngle = targetAngle
                     if settings.windUpBeforeFlyOut > 0.01 {
                         launch.phase = .windUp(elapsed: 0.0, duration: 0.25 / speed)
                     } else {
                         launch.phase = .flyOut(elapsed: 0.0, duration: 0.40 / speed)
+                        onFocusLaunchedApp?()
                         if !launch.playedFlyOutSound {
                             launch.playedFlyOutSound = true
                             onSoundEvent?(.flyOutWhoosh)
                         }
                     }
                 } else {
-                    launch.phase = .spinning(elapsed: next, duration: duration)
+                    launch.phase = .settlingSpin(
+                        elapsed: next,
+                        duration: duration,
+                        startAngle: startAngle,
+                        targetAngle: targetAngle
+                    )
                 }
+
             case .windUp(let elapsed, let duration):
                 let next = elapsed + dt
                 if next >= duration {
                     launch.phase = .flyOut(elapsed: 0.0, duration: 0.40 / speed)
+                    onFocusLaunchedApp?()
                     if !launch.playedFlyOutSound {
                         launch.playedFlyOutSound = true
                         onSoundEvent?(.flyOutWhoosh)
@@ -1377,7 +1535,8 @@ public final class VitaPhysicsEngine {
             let scale = 1.0 + (popScale - 1.0) * scaleEase * 0.72 + apexBoost
 
             let spinEase = 1.0 - pow(1.0 - p, 2.15)
-            let rotY = spins * Double.pi * 2.0 * spinEase
+            let fallbackRotY = spins * Double.pi * 2.0 * spinEase
+            let rotY = (launch.spinAngle > 0.0001) ? launch.spinAngle : fallbackRotY
             let rotX = -0.20 * sin(Double.pi * p)
 
             return BubbleRenderState(
@@ -1396,6 +1555,64 @@ public final class VitaPhysicsEngine {
                 rotY: Float(rotY),
                 rotZ: 0.0,
                 shadowBoost: Float(1.0 + 0.85 * scaleEase),
+                zoomBlurAmount: 0.0,
+                isDragging: false,
+                isLaunching: true
+            )
+
+        case .waitingSpin(let elapsed, let angle, _, _):
+            // Alive floating glass orb spinning smoothly at center while target app finishes cold-launching
+            let baseCenterScale = 1.0 + (popScale - 1.0) * 0.72
+            let pulse = sin(elapsed * 4.2)
+            let scale = baseCenterScale + pulse * 0.038
+            let hoverGlow = Float(0.24 + 0.16 * (0.5 + 0.5 * pulse))
+            let rotX = -0.075 * sin(elapsed * 3.1)
+
+            return BubbleRenderState(
+                appID: app.id,
+                globalIndex: globalIndex,
+                page: page,
+                screenCenter: screenCenter,
+                radius: metrics.bubbleRadius,
+                scale: Float(scale),
+                squashX: 1.0,
+                squashY: 1.0,
+                hoverGlow: hoverGlow,
+                alpha: 1.0,
+                labelAlpha: 0.0,
+                rotX: Float(rotX),
+                rotY: Float(angle),
+                rotZ: 0.0,
+                shadowBoost: Float(1.55 + 0.12 * pulse),
+                zoomBlurAmount: 0.0,
+                isDragging: false,
+                isLaunching: true
+            )
+
+        case .settlingSpin(let elapsed, let duration, let startAngle, let targetAngle):
+            // Velocity-matched final revolution decelerating smoothly to exact front-face 0° before wind-up
+            let p = clamp(elapsed / max(0.001, duration), 0.0, 1.0)
+            let ease = 1.0 - (1.0 - p) * (1.0 - p)
+            let rotY = startAngle + (targetAngle - startAngle) * ease
+            let baseCenterScale = 1.0 + (popScale - 1.0) * 0.72
+            let hoverGlow = Float(0.28 * (1.0 - p))
+
+            return BubbleRenderState(
+                appID: app.id,
+                globalIndex: globalIndex,
+                page: page,
+                screenCenter: screenCenter,
+                radius: metrics.bubbleRadius,
+                scale: Float(baseCenterScale),
+                squashX: 1.0,
+                squashY: 1.0,
+                hoverGlow: hoverGlow,
+                alpha: 1.0,
+                labelAlpha: 0.0,
+                rotX: 0.0,
+                rotY: Float(rotY),
+                rotZ: 0.0,
+                shadowBoost: 1.55,
                 zoomBlurAmount: 0.0,
                 isDragging: false,
                 isLaunching: true

@@ -63,7 +63,17 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
             self?.layoutStore.saveOrder(updatedApps.map(\.id))
         }
         physics.onLaunchApp = { [weak self] app in
-            self?.launcher.launch(app)
+            guard let self else { return }
+            self.physics.beginWaitingForLaunchedApp(appID: app.id)
+            self.launcher.launch(app) { [weak self] in
+                self?.physics.markLaunchedAppReady(appID: app.id)
+            }
+        }
+        physics.onFocusLaunchedApp = { [weak self] in
+            self?.launcher.activateLaunchedApp()
+        }
+        physics.onCancelLaunchWait = { [weak self] in
+            self?.launcher.cancelPendingWait()
         }
         physics.onSoundEvent = { [weak self] effect in
             guard let self else { return }
@@ -93,9 +103,12 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
         controller.shouldRestorePreviousAppFocus = { [weak self] in
             self?.settingsController?.isVisible != true
         }
+        controller.onPresentationChanged = { [weak self] presented in
+            self?.settingsController?.setFloatingAboveLaunchpad(presented)
+        }
 
         controller.launchpadView.onRequestSettings = { [weak self] in
-            self?.ensureSettingsController().show()
+            self?.ensureSettingsController().show(aboveLaunchpad: true)
         }
         controller.launchpadView.onRequestRescan = { [weak self] in
             self?.reloadApplicationsAsync(preserveOrder: true, priority: .userInitiated)
@@ -284,10 +297,8 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuOpenSettings() {
-        if launchpadController?.isPresented != true {
-            launchpadController?.present()
-        }
-        ensureSettingsController().show()
+        let launchpadVisible = (launchpadController?.isPresented == true) && !physics.isDismissing
+        ensureSettingsController().show(aboveLaunchpad: launchpadVisible)
     }
 
     @objc private func menuRescan() {

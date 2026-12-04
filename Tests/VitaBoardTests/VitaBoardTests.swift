@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
@@ -416,5 +417,121 @@ struct VitaBoardTests {
         #expect(settings.data.developerModeEnabled == true)
         #expect(settings.activeMotionFeelPreset == .classic)
         #expect(settings.data.lensRefraction == VitaSettingsSnapshot().lensRefraction)
+    }
+
+    @Test("Cold app launch spins continuously until app window is ready, then aligns seamlessly to 0 deg and flies out")
+    @MainActor
+    func continuousWaitSpinUntilAppReady() {
+        let engine = VitaPhysicsEngine()
+        let apps = (0..<22).map { i in
+            AppEntry(id: "com.cold.app\(i)", name: "ColdApp \(i)", bundlePath: "/Applications/ColdApp\(i).app")
+        }
+        engine.setApps(apps)
+
+        let viewport = CGSize(width: 1920, height: 1080)
+        let settings = VitaSettingsSnapshot()
+        engine.snapToSteadyState(page: 0, viewportSize: viewport, settings: settings)
+
+        var focusedTarget = false
+        var dismissed = false
+        engine.onLaunchApp = { app in
+            engine.beginWaitingForLaunchedApp(appID: app.id)
+        }
+        engine.onFocusLaunchedApp = { focusedTarget = true }
+        engine.onDismissComplete = { dismissed = true }
+
+        let metrics = VitaGridMetrics(viewportSize: viewport, settings: settings)
+        engine.triggerLaunch(appIndex: 3, startCenter: metrics.geometry(forGlobalIndex: 3).position, settings: settings)
+
+        var sawWaitingSpin = false
+        var sawSettlingSpin = false
+        var prevRotY: Float = -1.0
+
+        // Simulate 1.4 seconds of cold app startup (bubble MUST stay in continuous waitingSpin!)
+        for _ in 0..<84 {
+            engine.step(dt: 1.0 / 60.0, viewportSize: viewport, settings: settings)
+            if case .waitingSpin = engine.launchState?.phase {
+                sawWaitingSpin = true
+            }
+            if let s = engine.buildRenderStates(viewportSize: viewport, settings: settings).first(where: { $0.isLaunching }) {
+                // Continuous monotonic rotation with zero jumps or backward snaps
+                #expect(s.rotY >= prevRotY - 0.001)
+                if prevRotY >= 0 {
+                    #expect((s.rotY - prevRotY) < 0.65)
+                }
+                prevRotY = s.rotY
+            }
+        }
+
+        #expect(sawWaitingSpin)
+        #expect(!dismissed)
+        #expect(engine.backgroundAlpha == 1.0)
+
+        // Now target app window paints behind the wave -> mark ready!
+        engine.markLaunchedAppReady(appID: "com.cold.app3")
+
+        var settledAngleMod2Pi: Double?
+        for _ in 0..<180 {
+            if dismissed { break }
+            engine.step(dt: 1.0 / 60.0, viewportSize: viewport, settings: settings)
+            if case .settlingSpin(_, _, _, let targetAngle) = engine.launchState?.phase {
+                sawSettlingSpin = true
+                settledAngleMod2Pi = targetAngle.truncatingRemainder(dividingBy: Double.pi * 2.0)
+            }
+        }
+
+        #expect(sawSettlingSpin)
+        #expect(abs(settledAngleMod2Pi ?? 1.0) < 0.0001)
+        #expect(focusedTarget)
+        #expect(dismissed)
+        #expect(engine.isHidden)
+    }
+
+    @Test("SettingsWindow uses native full-size content chrome with integrated traffic lights and closes cleanly")
+    @MainActor
+    func settingsWindowChromeAndClose() {
+        let settings = VitaSettings(loadFromDefaults: false)
+        let ctrl = SettingsWindowController(
+            settings: settings,
+            onRescanApps: {},
+            onSortAppsAZ: {},
+            onResetAppOrder: {},
+            onQuit: {}
+        )
+        let win = ctrl.underlyingWindow
+        win.layoutIfNeeded()
+
+        // Full-size content must match window size 1:1 (zero detached 28pt transparent gap above sidebar!)
+        #expect(abs(win.frame.width - 676) < 1.0)
+        #expect(abs(win.frame.height - 596) < 1.0)
+        if let content = win.contentView {
+            #expect(abs(content.frame.width - 676) < 1.0)
+            #expect(abs(content.frame.height - 596) < 1.0)
+        }
+        #expect(win.isOpaque == true)
+        #expect(win.styleMask.contains(.closable))
+        #expect(win.level == .normal)
+
+        // Verify real close button is enabled, sits inside the top-left of the sidebar, and closes the window!
+        let closeBtn = win.standardWindowButton(.closeButton)
+        #expect(closeBtn != nil)
+        #expect(closeBtn?.isEnabled == true)
+        if let closeBtn {
+            let btnInWin = closeBtn.convert(closeBtn.bounds, to: nil)
+            #expect(btnInWin.maxY <= win.frame.height + 1.0)
+            #expect(btnInWin.minY >= win.frame.height - 32.0)
+        }
+
+        // Switching Launchpad float state adjusts window level cleanly
+        ctrl.setFloatingAboveLaunchpad(true)
+        #expect(win.level.rawValue > NSWindow.Level.normal.rawValue)
+        ctrl.setFloatingAboveLaunchpad(false)
+        #expect(win.level == .normal)
+
+        // Closing via close() cleanly hides without releasing
+        win.orderFront(nil)
+        #expect(ctrl.isVisible == true)
+        closeBtn?.performClick(nil)
+        #expect(ctrl.isVisible == false)
     }
 }

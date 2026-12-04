@@ -17,6 +17,7 @@ public final class LaunchpadWindowController {
 
     public private(set) var isPresented: Bool = false
     public var shouldRestorePreviousAppFocus: (() -> Bool)?
+    public var onPresentationChanged: ((Bool) -> Void)?
 
     private var previousFrontmostApp: NSRunningApplication?
     private var lastConfiguredScreenFrame: CGRect
@@ -107,6 +108,7 @@ public final class LaunchpadWindowController {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(launchpadView)
+        onPresentationChanged?(true)
     }
 
     public func dismiss() {
@@ -118,6 +120,7 @@ public final class LaunchpadWindowController {
         isPresented = false
         launchpadView.isPaused = true
         window.orderOut(nil)
+        onPresentationChanged?(false)
 
         // When dismissing without launching a new app, smoothly hand focus back to the user's previous app
         if !physics.dismissedViaLaunch && (shouldRestorePreviousAppFocus?() ?? true) {
