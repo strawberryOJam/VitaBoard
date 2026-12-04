@@ -205,7 +205,7 @@ struct VitaBoardTests {
         let maxEarlyScale = earlyStates.map(\.scale).max() ?? 0
         #expect(maxEarlyScale > 1.8)
 
-        // 2. Vertical page flip produces deep 3D X-axis tilt (> 22°) AND oscillates back past 0° (pendulum rock!)
+        // 2. Vertical page flip produces tasteful 3D X-axis tilt (~18-32°) AND gently oscillates past 0°
         engine.snapToSteadyState(page: 0, viewportSize: viewport, settings: settings)
         engine.stepPage(delta: 1, viewportSize: viewport, settings: settings)
 
@@ -219,10 +219,11 @@ struct VitaBoardTests {
                 minNegRotX = min(minNegRotX, s.rotX)
             }
         }
-        #expect(max(maxPosRotX, abs(minNegRotX)) > 0.38)
-        #expect(maxPosRotX > 0.05 && minNegRotX < -0.05)
+        let peakScrollTilt = max(maxPosRotX, abs(minNegRotX))
+        #expect(peakScrollTilt > 0.24 && peakScrollTilt < 0.72)
+        #expect(maxPosRotX > 0.03 && minNegRotX < -0.03)
 
-        // 3. Mouse hover entry produces noticeable 3D wobble tilt (> 15°)
+        // 3. Mouse hover entry produces refined, controlled 3D wobble tilt (~10-28°)
         engine.snapToSteadyState(page: 0, viewportSize: viewport, settings: settings)
         let metrics = VitaGridMetrics(viewportSize: viewport, settings: settings)
         let c = metrics.geometry(forGlobalIndex: 11).position
@@ -239,7 +240,7 @@ struct VitaBoardTests {
                 peakHoverTilt = max(peakHoverTilt, hypot(s.rotX, s.rotY))
             }
         }
-        #expect(peakHoverTilt > 0.28)
+        #expect(peakHoverTilt > 0.14 && peakHoverTilt < 0.55)
     }
 
     @Test("Bilingual localization covers Chinese and English and survives resetAll")
@@ -381,5 +382,39 @@ struct VitaBoardTests {
             engine.step(dt: 1.0 / 60.0, viewportSize: viewport, settings: settings)
         }
         #expect(engine.backgroundAlpha > 0.65)
+    }
+
+    @Test("Developer mode hides parametric defaults, supports presets and resets cleanly")
+    @MainActor
+    func developerMenuAndMotionPresets() {
+        let settings = VitaSettings(loadFromDefaults: false)
+        // Developer menu is hidden by default for everyday users
+        #expect(settings.data.developerModeEnabled == false)
+        #expect(settings.activeMotionFeelPreset == .classic)
+
+        // Applying Motion Feel presets updates physics cleanly
+        settings.applyMotionFeelPreset(.calm)
+        #expect(settings.activeMotionFeelPreset == .calm)
+        #expect(settings.data.tiltAngleStrength < 0.5)
+
+        settings.applyMotionFeelPreset(.lively)
+        #expect(settings.activeMotionFeelPreset == .lively)
+        #expect(settings.data.tiltAngleStrength > 0.9)
+
+        // Tweaking raw parameters in Developer mode marks preset as custom
+        settings.data.developerModeEnabled = true
+        settings.data.waveTheme = .sakuraPink
+        settings.data.language = .zhHans
+        settings.data.tiltAngleStrength = 1.75
+        settings.data.lensRefraction = 0.88
+        #expect(settings.activeMotionFeelPreset == nil)
+
+        // Resetting developer parameters restores factory physics/optics while preserving theme, language & dev mode
+        settings.resetDeveloperParameters()
+        #expect(settings.data.waveTheme == .sakuraPink)
+        #expect(settings.data.language == .zhHans)
+        #expect(settings.data.developerModeEnabled == true)
+        #expect(settings.activeMotionFeelPreset == .classic)
+        #expect(settings.data.lensRefraction == VitaSettingsSnapshot().lensRefraction)
     }
 }

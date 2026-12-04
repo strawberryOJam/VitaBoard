@@ -7,7 +7,8 @@ DerivedData/
 *.xcworkspace/xcuserdata/
 xcuserdata/
 
-# macOS Finder & temp files
+# macOS Finder, IDE & temp files
+.openidea/
 .DS_Store
 *.swp
 *.tmp

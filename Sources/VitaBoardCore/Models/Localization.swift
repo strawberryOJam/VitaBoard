@@ -67,6 +67,82 @@ public struct L10n: Sendable {
     public var menuQuit: String { t("退出 VitaBoard", "Quit VitaBoard") }
     public var statusTooltip: String { t("VitaBoard 启动台 (Option + Space)", "VitaBoard (Option + Space)") }
 
+    // MARK: - Settings Sidebar & Section Headers
+    public var sidebarAppearance: String { t("外观", "Appearance") }
+    public var sidebarExperience: String { t("交互与音效", "Feel & Sound") }
+    public var sidebarGeneral: String { t("通用", "General") }
+    public var sidebarDeveloper: String { t("开发者", "Developer") }
+    public var sidebarAdvancedHeader: String { t("高级调试", "ADVANCED") }
+
+    public var appearanceSubtitle: String { t("自定义波浪主题、网格密度与图标显示", "Customize wave themes, grid layout, and icon labels") }
+    public var experienceSubtitle: String { t("调整气泡动态手感、玻璃音效与快捷操作", "Tune bubble motion feel, sound effects, and shortcuts") }
+    public var generalSubtitle: String { t("语言、应用库整理与开发者参数入口", "Language, app library tools, and developer options") }
+    public var developerSubtitle: String { t("所有着色器、光学与物理弹簧参数实时生效", "Fine-tune shaders, glass optics, springs, and launch curves live") }
+
+    public var sectionWaveTheme: String { t("丝绸波浪主题", "Silk Wave Theme") }
+    public var sectionGridLayout: String { t("网格布局", "Grid Layout") }
+    public var sectionDisplayOptions: String { t("显示选项", "Display Options") }
+    public var sectionMotionFeel: String { t("气泡动态手感", "Bubble Motion Feel") }
+    public var sectionSoundEffects: String { t("声音反馈", "Audio Feedback") }
+    public var sectionShortcuts: String { t("快捷操作", "Shortcuts") }
+    public var sectionLanguage: String { t("界面语言", "Interface Language") }
+    public var sectionAppLibrary: String { t("应用库管理", "App Library") }
+    public var sectionDeveloperAccess: String { t("开发者菜单", "Developer Menu") }
+
+    public var gridShortTitleVita22: String { t("经典 22 宫格", "Classic 22") }
+    public var gridShortSubVita22: String { t("4-5-4-5-4 交错蜂巢", "4-5-4-5-4 honeycomb") }
+    public var gridShortTitleClassic10: String { t("舒展 10 宫格", "Spacious 10") }
+    public var gridShortSubClassic10: String { t("3-4-3 掌机经典", "3-4-3 classic") }
+    public var gridShortTitleDense27: String { t("紧凑 27 宫格", "Compact 27") }
+    public var gridShortSubDense27: String { t("5-6-5-6-5 高密视图", "5-6-5-6-5 dense") }
+
+    public func motionFeelTitle(_ preset: MotionFeelPreset) -> String {
+        switch preset {
+        case .calm: t("沉稳", "Calm")
+        case .classic: t("经典", "Classic")
+        case .lively: t("灵动", "Lively")
+        }
+    }
+
+    public func motionFeelDescription(_ preset: MotionFeelPreset) -> String {
+        switch preset {
+        case .calm: t("轻微倾角，克制利落", "Gentle tilt, quick settle")
+        case .classic: t("均衡弹性，自然立体", "Balanced 3D glass feel")
+        case .lively: t("饱满摇晃，活泼弹跳", "Bouncier swing & float")
+        }
+    }
+
+    public var motionFeelCustomBadge: String { t("已在开发者菜单中自定义", "Customized in Developer Menu") }
+
+    public var shortcutToggleLabel: String { t("唤起 / 关闭启动台", "Toggle Launchpad") }
+    public var shortcutPageLabel: String { t("上下翻页", "Switch Pages") }
+    public var shortcutPageKeys: String { t("滚轮 / ↑ ↓ / 空格", "Scroll / ↑ ↓ / Space") }
+    public var shortcutReorderLabel: String { t("拖拽排序图标", "Reorder Icons") }
+    public var shortcutReorderKeys: String { t("长按并拖动气泡", "Click & Drag Bubble") }
+    public var shortcutDismissLabel: String { t("快速退出", "Dismiss") }
+    public var shortcutDismissKeys: String { t("Esc / 点击空白处", "Esc / Click Empty Area") }
+
+    public var developerModeToggleTitle: String { t("显示开发者菜单", "Show Developer Menu") }
+    public var developerModeToggleDescription: String {
+        t("开启后在左侧边栏显示「开发者」菜单，可精调着色器、玻璃光学、物理弹簧与启动动画参数。",
+          "Reveals the Developer menu in the sidebar to fine-tune shaders, glass optics, springs, and animations.")
+    }
+    public var openDeveloperMenu: String { t("前往开发者菜单", "Open Developer Menu") }
+
+    public var devCatLayout: String { t("布局", "Layout") }
+    public var devCatWave: String { t("波浪", "Wave") }
+    public var devCatMotion: String { t("动画", "Motion") }
+    public var devCatPhysics: String { t("物理", "Physics") }
+    public var devCatOptics: String { t("光学与投影", "Optics") }
+
+    public var devSubGlass: String { t("3D 玻璃质感", "3D Glass Surface") }
+    public var devSubIcons: String { t("图标与标签渲染", "Icons & Labels") }
+    public var devSubShadow: String { t("投影参数", "Drop Shadows") }
+
+    public var resetSection: String { t("重置本项", "Reset Section") }
+    public var resetDeveloperParams: String { t("重置全部参数", "Reset Parameters") }
+    public var resetDefaults: String { t("恢复默认设置", "Reset to Defaults") }
+
     // MARK: - Settings Footer
     public var resetTab: String { t("重置本页", "Reset Tab") }
     public var resetAll: String { t("全部重置", "Reset All") }

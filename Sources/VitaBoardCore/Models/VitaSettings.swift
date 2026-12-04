@@ -128,9 +128,18 @@ public enum WaveTheme: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+public enum MotionFeelPreset: String, CaseIterable, Identifiable, Sendable {
+    case calm
+    case classic
+    case lively
+
+    public var id: String { rawValue }
+}
+
 public struct VitaSettingsSnapshot: Codable, Equatable, Sendable {
     // MARK: - General / Localization
     public var language: AppLanguage = .system
+    public var developerModeEnabled: Bool = false
 
     // MARK: - Layout
     public var gridPattern: GridPattern = .vita22
@@ -166,19 +175,19 @@ public struct VitaSettingsSnapshot: Codable, Equatable, Sendable {
     public var flyOutFadeStart: Double = 0.60          // 0.10...0.95
     public var backgroundFadeDuration: Double = 0.45   // 0.10...1.50s
 
-    // MARK: - Inertia
-    public var scrollInertiaStrength: Double = 1.15    // 0.0...2.0
-    public var bubbleFollowStiffness: Double = 175.0   // 60...400
-    public var bubbleFollowDamping: Double = 0.60      // 0.30...1.15
-    public var pageSnapStiffness: Double = 195.0       // 80...420
-    public var tiltAngleStrength: Double = 1.15        // 0.0...2.0 (3D pendulum tilt angle up to ~50°!)
-    public var wobbleDamping: Double = 0.24            // 0.10...0.85 (lower = longer lively pendulum rocking!)
-    public var hoverWobbleStrength: Double = 1.10      // 0.0...2.0 (mouse-hover 3D impact wobble & balance tilt!)
-    public var hoverMagneticStrength: Double = 0.90    // 0.0...1.5
-    public var ambientFloatAmount: Double = 0.85       // 0.0...1.5
-    public var jellySquashStrength: Double = 0.80      // 0.0...1.6
-    public var neighborRipplePush: Double = 0.78       // 0.0...1.5
-    public var rowCascadeLag: Double = 0.90            // 0.0...1.5
+    // MARK: - Inertia (refined, tactile PS Vita wobble without excessive thrashing)
+    public var scrollInertiaStrength: Double = 0.92    // 0.0...2.0
+    public var bubbleFollowStiffness: Double = 185.0   // 60...400
+    public var bubbleFollowDamping: Double = 0.66      // 0.30...1.15
+    public var pageSnapStiffness: Double = 205.0       // 80...420
+    public var tiltAngleStrength: Double = 0.72        // 0.0...2.0 (refined ~20-30° 3D glass rim tilt)
+    public var wobbleDamping: Double = 0.40            // 0.10...0.85 (crisp 1.5-2 cycle settle)
+    public var hoverWobbleStrength: Double = 0.64      // 0.0...2.0 (subtle tactile hover rock)
+    public var hoverMagneticStrength: Double = 0.75    // 0.0...1.5
+    public var ambientFloatAmount: Double = 0.60       // 0.0...1.5
+    public var jellySquashStrength: Double = 0.52      // 0.0...1.6
+    public var neighborRipplePush: Double = 0.62       // 0.0...1.5
+    public var rowCascadeLag: Double = 0.75            // 0.0...1.5
     public var soundEffectsEnabled: Bool = true
     public var soundEffectsVolume: Double = 0.45       // 0.0...1.0
 
@@ -212,7 +221,8 @@ public struct VitaSettingsSnapshot: Codable, Equatable, Sendable {
 @MainActor
 @Observable
 public final class VitaSettings {
-    private static let storageKey = "com.vitaboard.settings.v4"
+    private static let storageKey = "com.vitaboard.settings.v5"
+    private static let legacyStorageKeyV4 = "com.vitaboard.settings.v4"
 
     public var data: VitaSettingsSnapshot {
         didSet {
@@ -311,19 +321,132 @@ public final class VitaSettings {
         }
     }
 
-    public func resetAll() {
+    public var activeMotionFeelPreset: MotionFeelPreset? {
+        for preset in MotionFeelPreset.allCases {
+            let ref = Self.motionFeelValues(for: preset)
+            if abs(data.tiltAngleStrength - ref.tilt) < 0.03
+                && abs(data.wobbleDamping - ref.damping) < 0.03
+                && abs(data.hoverWobbleStrength - ref.hover) < 0.03
+                && abs(data.ambientFloatAmount - ref.float) < 0.03 {
+                return preset
+            }
+        }
+        return nil
+    }
+
+    public func applyMotionFeelPreset(_ preset: MotionFeelPreset) {
+        let v = Self.motionFeelValues(for: preset)
+        data.tiltAngleStrength = v.tilt
+        data.wobbleDamping = v.damping
+        data.hoverWobbleStrength = v.hover
+        data.ambientFloatAmount = v.float
+        data.jellySquashStrength = v.jelly
+        data.scrollInertiaStrength = v.inertia
+        data.neighborRipplePush = v.ripple
+    }
+
+    private static func motionFeelValues(for preset: MotionFeelPreset) -> (
+        tilt: Double, damping: Double, hover: Double, float: Double, jelly: Double, inertia: Double, ripple: Double
+    ) {
+        switch preset {
+        case .calm:
+            return (tilt: 0.42, damping: 0.56, hover: 0.36, float: 0.32, jelly: 0.30, inertia: 0.65, ripple: 0.38)
+        case .classic:
+            let d = VitaSettingsSnapshot()
+            return (
+                tilt: d.tiltAngleStrength,
+                damping: d.wobbleDamping,
+                hover: d.hoverWobbleStrength,
+                float: d.ambientFloatAmount,
+                jelly: d.jellySquashStrength,
+                inertia: d.scrollInertiaStrength,
+                ripple: d.neighborRipplePush
+            )
+        case .lively:
+            return (tilt: 1.05, damping: 0.28, hover: 0.95, float: 0.85, jelly: 0.78, inertia: 1.15, ripple: 0.82)
+        }
+    }
+
+    public func resetAll(preserveDeveloperMode: Bool = false) {
         let currentLanguage = data.language
+        let currentDevMode = data.developerModeEnabled
         var fresh = VitaSettingsSnapshot()
         fresh.language = currentLanguage
+        if preserveDeveloperMode {
+            fresh.developerModeEnabled = currentDevMode
+        }
         data = fresh
     }
 
+    public func resetDeveloperParameters() {
+        let defaults = VitaSettingsSnapshot()
+        // Preserve everyday preferences (language, theme, grid, sound, labels, dev toggle)
+        let savedLanguage = data.language
+        let savedDevMode = data.developerModeEnabled
+        let savedTheme = data.waveTheme
+        let savedGrid = data.gridPattern
+        let savedShowLabels = data.showLabels
+        let savedAutoBackdrop = data.autoBackdropFill
+        let savedPerPageHue = data.perPageHueShift
+        let savedSoundEnabled = data.soundEffectsEnabled
+        let savedSoundVolume = data.soundEffectsVolume
+
+        var next = defaults
+        next.language = savedLanguage
+        next.developerModeEnabled = savedDevMode
+        next.waveTheme = savedTheme
+        next.gridPattern = savedGrid
+        next.showLabels = savedShowLabels
+        next.autoBackdropFill = savedAutoBackdrop
+        next.perPageHueShift = savedPerPageHue
+        next.soundEffectsEnabled = savedSoundEnabled
+        next.soundEffectsVolume = savedSoundVolume
+        data = next
+    }
+
     private func load() {
-        guard let raw = UserDefaults.standard.data(forKey: Self.storageKey) else { return }
-        isLoading = true
-        defer { isLoading = false }
-        if let decoded = try? JSONDecoder().decode(VitaSettingsSnapshot.self, from: raw) {
-            data = decoded
+        if let raw = UserDefaults.standard.data(forKey: Self.storageKey) {
+            isLoading = true
+            defer { isLoading = false }
+            if let decoded = try? JSONDecoder().decode(VitaSettingsSnapshot.self, from: raw) {
+                data = decoded
+            }
+            return
+        }
+
+        // Smooth migration from v4: keep user's theme, language, grid & audio preferences
+        // while adopting the newly refined, calmer default wobble physics!
+        if let legacyRaw = UserDefaults.standard.data(forKey: Self.legacyStorageKeyV4),
+           let legacyDict = try? JSONSerialization.jsonObject(with: legacyRaw) as? [String: Any] {
+            var migrated = VitaSettingsSnapshot()
+            if let langStr = legacyDict["language"] as? String, let lang = AppLanguage(rawValue: langStr) {
+                migrated.language = lang
+            }
+            if let themeStr = legacyDict["waveTheme"] as? String, let theme = WaveTheme(rawValue: themeStr) {
+                migrated.waveTheme = theme
+            }
+            if let gridStr = legacyDict["gridPattern"] as? String, let grid = GridPattern(rawValue: gridStr) {
+                migrated.gridPattern = grid
+            }
+            if let showLabels = legacyDict["showLabels"] as? Bool {
+                migrated.showLabels = showLabels
+            }
+            if let autoBackdrop = legacyDict["autoBackdropFill"] as? Bool {
+                migrated.autoBackdropFill = autoBackdrop
+            }
+            if let perPage = legacyDict["perPageHueShift"] as? Bool {
+                migrated.perPageHueShift = perPage
+            }
+            if let soundOn = legacyDict["soundEffectsEnabled"] as? Bool {
+                migrated.soundEffectsEnabled = soundOn
+            }
+            if let soundVol = legacyDict["soundEffectsVolume"] as? Double {
+                migrated.soundEffectsVolume = soundVol
+            }
+            isLoading = true
+            data = migrated
+            isLoading = false
+            persist()
         }
     }
 

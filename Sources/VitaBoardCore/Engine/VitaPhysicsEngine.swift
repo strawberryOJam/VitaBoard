@@ -384,9 +384,9 @@ public final class VitaPhysicsEngine {
         if delta != 0 {
             currentPage = clamped
             let dir = Double(delta > 0 ? 1 : -1)
-            scrollVelocity += dir * 2.1
-            // Inject dramatic PS Vita 3D X-axis rocking kick across all bubbles on page flip!
-            injectScrollTiltKick(direction: dir, magnitude: 5.4 * settings.tiltAngleStrength)
+            scrollVelocity += dir * 1.95
+            // Crisp PS Vita 3D X-axis rocking kick across bubbles on page flip (refined ~22-28° peak)
+            injectScrollTiltKick(direction: dir, magnitude: 1.5 * settings.tiltAngleStrength)
             onSoundEvent?(.pageTurn)
         }
         isActivelyScrolling = false
@@ -431,13 +431,13 @@ public final class VitaPhysicsEngine {
                 let next = min(max(0, currentPage + dir), Int(maxPage))
                 if next != currentPage {
                     currentPage = next
-                    scrollVelocity = Double(dir) * 2.8
-                    injectScrollTiltKick(direction: Double(dir), magnitude: 6.2 * settings.tiltAngleStrength)
+                    scrollVelocity = Double(dir) * 2.4
+                    injectScrollTiltKick(direction: Double(dir), magnitude: 2.5 * settings.tiltAngleStrength)
                     onSoundEvent?(.pageTurn)
                 } else {
-                    // Rubber-band bounce nudge + rocking wobble at boundary!
-                    scrollVelocity = Double(dir) * 1.35
-                    injectScrollTiltKick(direction: Double(dir), magnitude: 3.6 * settings.tiltAngleStrength)
+                    // Gentle rubber-band bounce nudge + rocking wobble at boundary
+                    scrollVelocity = Double(dir) * 1.1
+                    injectScrollTiltKick(direction: Double(dir), magnitude: 1.5 * settings.tiltAngleStrength)
                 }
                 isActivelyScrolling = false
             }
@@ -478,45 +478,42 @@ public final class VitaPhysicsEngine {
         let hoverWobble = settings.hoverWobbleStrength
 
         if newHover != hoveredAppID {
-            // Subtle tail rock when cursor leaves previous bubble
+            // Gentle tail rock when cursor leaves previous bubble
             if let oldID = hoveredAppID, hoverWobble > 0.01, var oldBody = bodies[oldID] {
-                oldBody.rotYVel += clamp(pointerVelocity.x * 0.0028, -4.5, 4.5) * hoverWobble
-                oldBody.rotXVel += clamp(-pointerVelocity.y * 0.0028, -4.5, 4.5) * hoverWobble
+                oldBody.rotYVel += clamp(pointerVelocity.x * 0.0016, -2.4, 2.4) * hoverWobble
+                oldBody.rotXVel += clamp(-pointerVelocity.y * 0.0016, -2.4, 2.4) * hoverWobble
                 bodies[oldID] = oldBody
             }
 
             hoveredAppID = newHover
 
             if let id = newHover, let hitCenter = hit?.center, var body = bodies[id] {
-                // REAL PS VITA HOVER IMPACT WOBBLE!!
-                // Touching/entering a bubble kicks its 3D angular pendulum spring sharply from the contact edge,
-                // causing a crisp, unmistakable 2-3 cycle 3D glass wobble!
+                // Refined PS Vita hover impact wobble: crisp, tactile 3D rock without wild thrashing
                 let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
                 let relX = clamp(Double(point.x - hitCenter.x) / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
                 let relY = clamp(Double(point.y - hitCenter.y) / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
 
-                // Combine entry-edge press torque + cursor swipe momentum for unmistakable vivid 3D wobble!
-                let swipeTorqueY = clamp(pointerVelocity.x * 0.0065, -9.5, 9.5)
-                let swipeTorqueX = clamp(-pointerVelocity.y * 0.0065, -9.5, 9.5)
-                let edgeTorqueY = relX * 8.2
-                let edgeTorqueX = -relY * 8.2
+                let swipeTorqueY = clamp(pointerVelocity.x * 0.0024, -3.6, 3.6)
+                let swipeTorqueX = clamp(-pointerVelocity.y * 0.0024, -3.6, 3.6)
+                let edgeTorqueY = relX * 3.4
+                let edgeTorqueX = -relY * 3.4
 
-                let baseRock = (abs(swipeTorqueX) + abs(swipeTorqueY) < 2.5) ? 4.8 : 0.0
+                let baseRock = (abs(swipeTorqueX) + abs(swipeTorqueY) < 1.4) ? 1.8 : 0.0
                 body.rotYVel += (edgeTorqueY + swipeTorqueY + (relX >= 0 ? baseRock : -baseRock)) * hoverWobble
-                body.rotXVel += (edgeTorqueX + swipeTorqueX + (relY >= 0 ? -baseRock * 0.75 : baseRock * 0.75)) * hoverWobble
-                body.rotZVel += clamp((relX * -relY) * 2.2, -2.0, 2.0) * hoverWobble
+                body.rotXVel += (edgeTorqueX + swipeTorqueX + (relY >= 0 ? -baseRock * 0.72 : baseRock * 0.72)) * hoverWobble
+                body.rotZVel += clamp((relX * -relY) * 0.85, -0.85, 0.85) * hoverWobble
 
-                body.scaleVel += 1.75 * settings.hoverMagneticStrength
-                body.squashVel += 2.2 * settings.jellySquashStrength
+                body.scaleVel += 1.15 * settings.hoverMagneticStrength
+                body.squashVel += 1.25 * settings.jellySquashStrength
                 bodies[id] = body
                 onSoundEvent?(.hoverTick)
             }
         } else if let id = newHover, hoverWobble > 0.01, var body = bodies[id] {
-            // While moving mouse ON TOP of a bubble, cursor motion continuously excites lively 3D rocking!
+            // Subtle micro-rock while gliding cursor across a hovered bubble
             let speed = simd_length(pointerVelocity)
-            if speed > 22.0 {
-                body.rotYVel += clamp(pointerVelocity.x * 0.0012, -3.2, 3.2) * hoverWobble
-                body.rotXVel += clamp(-pointerVelocity.y * 0.0012, -3.2, 3.2) * hoverWobble
+            if speed > 36.0 {
+                body.rotYVel += clamp(pointerVelocity.x * 0.00065, -1.6, 1.6) * hoverWobble
+                body.rotXVel += clamp(-pointerVelocity.y * 0.00065, -1.6, 1.6) * hoverWobble
                 bodies[id] = body
             }
         }
@@ -1034,21 +1031,21 @@ public final class VitaPhysicsEngine {
                 body.scaleVel += sAcc * dt
                 body.scale += body.scaleVel * dt
 
-                // Dramatic 3D glass coin pendulum swing up to ±52° (0.90 rad) while dragging
+                // Refined 3D glass coin pendulum swing up to ~38° while dragging
                 let linAcc = (body.vel - body.prevVel) / dt
                 body.prevVel = body.vel
-                let dragTargetRotY = clamp((body.vel.x * 0.00072 + linAcc.x * 0.000035) * tiltStrength, -0.90, 0.90)
-                let dragTargetRotX = clamp((-body.vel.y * 0.00072 - linAcc.y * 0.000035) * tiltStrength, -0.90, 0.90)
-                let dragTargetRotZ = clamp(body.vel.x * 0.00014 * tiltStrength, -0.18, 0.18)
+                let dragTargetRotY = clamp((body.vel.x * 0.00052 + linAcc.x * 0.000024) * tiltStrength, -0.66, 0.66)
+                let dragTargetRotX = clamp((-body.vel.y * 0.00052 - linAcc.y * 0.000024) * tiltStrength, -0.66, 0.66)
+                let dragTargetRotZ = clamp(body.vel.x * 0.00010 * tiltStrength, -0.14, 0.14)
 
                 let dragAngK = 175.0
-                let dragAngC = 2.0 * sqrt(dragAngK) * max(0.22, wobbleDampRatio * 1.1)
+                let dragAngC = 2.0 * sqrt(dragAngK) * max(0.32, wobbleDampRatio * 1.1)
                 body.rotXVel += ((dragTargetRotX - body.rotX) * dragAngK - body.rotXVel * dragAngC) * dt
-                body.rotX = clamp(body.rotX + body.rotXVel * dt, -0.96, 0.96)
+                body.rotX = clamp(body.rotX + body.rotXVel * dt, -0.74, 0.74)
                 body.rotYVel += ((dragTargetRotY - body.rotY) * dragAngK - body.rotYVel * dragAngC) * dt
-                body.rotY = clamp(body.rotY + body.rotYVel * dt, -0.96, 0.96)
+                body.rotY = clamp(body.rotY + body.rotYVel * dt, -0.74, 0.74)
                 body.rotZVel += ((dragTargetRotZ - body.rotZ) * 160.0 - body.rotZVel * 12.0) * dt
-                body.rotZ = clamp(body.rotZ + body.rotZVel * dt, -0.24, 0.24)
+                body.rotZ = clamp(body.rotZ + body.rotZVel * dt, -0.18, 0.18)
 
                 let dragStretchTarget = clamp((abs(body.vel.y) - abs(body.vel.x)) * 0.00014 * jellyStrength, -0.14, 0.14)
                 let qAcc = (dragStretchTarget - body.squash) * 340.0 - body.squashVel * 13.5
@@ -1062,44 +1059,44 @@ public final class VitaPhysicsEngine {
                 let floatX = (sin(tPhase * 1.18) * 0.68 + sin(tPhase * 0.63 + 1.4) * 0.32) * ambientAmp
                 let floatY = (cos(tPhase * 0.96 + 0.5) * 0.70 + sin(tPhase * 1.52) * 0.30) * ambientAmp * 1.18
                 let breathScale = 1.0 + sin(tPhase * 1.35) * 0.015 * settings.ambientFloatAmount
-                let idleRockX = sin(tPhase * 0.92 + 0.4) * 0.055 * settings.ambientFloatAmount
-                let idleRockY = cos(tPhase * 0.78 + 1.1) * 0.055 * settings.ambientFloatAmount
-                let idleRollZ = sin(tPhase * 0.85) * 0.024 * settings.ambientFloatAmount
+                let idleRockX = sin(tPhase * 0.92 + 0.4) * 0.036 * settings.ambientFloatAmount
+                let idleRockY = cos(tPhase * 0.78 + 1.1) * 0.036 * settings.ambientFloatAmount
+                let idleRollZ = sin(tPhase * 0.85) * 0.015 * settings.ambientFloatAmount
 
-                // 2. Hover magnetic lift + lively 3D balance-board tilt under cursor!
+                // 2. Hover magnetic lift + refined 3D balance-board tilt under cursor
                 var hoverOffset = SIMD2<Double>.zero
                 var targetScale = breathScale
-                var targetRotX = idleRockX - gyroSmooth.y * 0.12 * gyroStrength
-                var targetRotY = idleRockY + gyroSmooth.x * 0.14 * gyroStrength
+                var targetRotX = idleRockX - gyroSmooth.y * 0.08 * gyroStrength
+                var targetRotY = idleRockY + gyroSmooth.x * 0.10 * gyroStrength
                 var targetHoverGlow = 0.0
 
                 if let ptr = pointerLocation, abs(pageDelta) < 0.65, launchState == nil, !isOpening, !isDismissing {
                     let dx = Double(ptr.x) - baseTarget.x
                     let dy = Double(ptr.y) - baseTarget.y
                     let dist = hypot(dx, dy)
-                    let influenceR = Double(metrics.bubbleRadius) * 2.55
+                    let influenceR = Double(metrics.bubbleRadius) * 2.45
                     if dist < influenceR && dist > 0.001 {
-                        let w = pow(1.0 - dist / influenceR, 1.80) * hoverStrength
-                        hoverOffset = SIMD2<Double>(dx, dy) * (0.095 * w)
-                        let isDirectHover = (app.id == hoveredAppID || dist < Double(metrics.bubbleRadius) * 1.16)
+                        let w = pow(1.0 - dist / influenceR, 1.85) * hoverStrength
+                        hoverOffset = SIMD2<Double>(dx, dy) * (0.075 * w)
+                        let isDirectHover = (app.id == hoveredAppID || dist < Double(metrics.bubbleRadius) * 1.14)
 
                         if app.id == pressedAppID {
-                            targetScale = 1.12 // Hold swell right before drag
+                            targetScale = 1.10 // Hold swell right before drag
                             targetHoverGlow = 0.95
                         } else if isDirectHover {
-                            targetScale = breathScale * (1.0 + 0.105 * hoverStrength)
+                            targetScale = breathScale * (1.0 + 0.085 * hoverStrength)
                             targetHoverGlow = 1.0
-                            // Vivid 3D balance-board tilt (up to ±34°) + playful alive wobble while hovered!
+                            // Refined 3D balance-board tilt + subtle living shimmer while hovered
                             let relX = clamp(dx / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
                             let relY = clamp(dy / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
-                            let aliveWobbleX = sin(elapsedTime * 4.6 + body.phaseOffset) * 0.10 * hoverWobble
-                            let aliveWobbleY = cos(elapsedTime * 3.9 + body.phaseOffset) * 0.10 * hoverWobble
-                            targetRotY += (relX * 0.58 * hoverWobble) + aliveWobbleY
-                            targetRotX += (-relY * 0.58 * hoverWobble) + aliveWobbleX
+                            let aliveWobbleX = sin(elapsedTime * 3.4 + body.phaseOffset) * 0.026 * hoverWobble
+                            let aliveWobbleY = cos(elapsedTime * 2.9 + body.phaseOffset) * 0.026 * hoverWobble
+                            targetRotY += (relX * 0.28 * hoverWobble) + aliveWobbleY
+                            targetRotX += (-relY * 0.28 * hoverWobble) + aliveWobbleX
                         } else {
-                            targetHoverGlow = w * 0.28
-                            targetRotY += clamp((dx / Double(metrics.bubbleRadius)) * 0.18 * w * hoverWobble, -0.25, 0.25)
-                            targetRotX += clamp((-dy / Double(metrics.bubbleRadius)) * 0.18 * w * hoverWobble, -0.25, 0.25)
+                            targetHoverGlow = w * 0.24
+                            targetRotY += clamp((dx / Double(metrics.bubbleRadius)) * 0.12 * w * hoverWobble, -0.18, 0.18)
+                            targetRotX += clamp((-dy / Double(metrics.bubbleRadius)) * 0.12 * w * hoverWobble, -0.18, 0.18)
                         }
                     }
                 }
@@ -1170,27 +1167,28 @@ public final class VitaPhysicsEngine {
                 let linAcc = (body.vel - body.prevVel) / dt
                 body.prevVel = body.vel
 
-                let openTiltAtten = isOpening ? 0.24 : 1.0
-                let motionTiltX = clamp((body.vel.y * 0.00052 + linAcc.y * 0.000024) * tiltStrength * openTiltAtten, -0.88, 0.88)
-                let motionTiltY = clamp((body.vel.x * 0.00068 + linAcc.x * 0.000030) * tiltStrength * openTiltAtten, -0.88, 0.88)
-                let scrollDirectTiltX = clamp(-scrollVelocity * 0.44 * tiltStrength, -0.86, 0.86)
+                let openTiltAtten = isOpening ? 0.20 : 1.0
+                let motionTiltX = clamp((body.vel.y * 0.000085 + linAcc.y * 0.0000018) * tiltStrength * openTiltAtten, -0.45, 0.45)
+                let motionTiltY = clamp((body.vel.x * 0.000110 + linAcc.x * 0.0000022) * tiltStrength * openTiltAtten, -0.45, 0.45)
+                let scrollDirectTiltX = clamp(-scrollVelocity * 0.11 * tiltStrength, -0.34, 0.34)
 
-                let desiredRotX = clamp(targetRotX + motionTiltX + scrollDirectTiltX, -0.92, 0.92)
-                let desiredRotY = clamp(targetRotY + motionTiltY, -0.92, 0.92)
-                let desiredRotZ = clamp(idleRollZ + body.vel.x * 0.00009 * tiltStrength * openTiltAtten, -0.18, 0.18)
+                let maxAngle = clamp(0.46 * max(0.6, tiltStrength), 0.32, 0.85)
+                let desiredRotX = clamp(targetRotX + motionTiltX + scrollDirectTiltX, -maxAngle, maxAngle)
+                let desiredRotY = clamp(targetRotY + motionTiltY, -maxAngle, maxAngle)
+                let desiredRotZ = clamp(idleRollZ + body.vel.x * 0.00004 * tiltStrength * openTiltAtten, -0.10, 0.10)
 
-                // Integrate underdamped 3D pendulum angular springs!
+                // Integrate underdamped 3D pendulum angular springs (proportional & non-saturating)
                 let rotXAcc = (desiredRotX - body.rotX) * angK - body.rotXVel * angC
                 body.rotXVel += rotXAcc * dt
-                body.rotX = clamp(body.rotX + body.rotXVel * dt, -0.98, 0.98)
+                body.rotX = clamp(body.rotX + body.rotXVel * dt, -maxAngle * 1.18, maxAngle * 1.18)
 
                 let rotYAcc = (desiredRotY - body.rotY) * angK - body.rotYVel * angC
                 body.rotYVel += rotYAcc * dt
-                body.rotY = clamp(body.rotY + body.rotYVel * dt, -0.98, 0.98)
+                body.rotY = clamp(body.rotY + body.rotYVel * dt, -maxAngle * 1.18, maxAngle * 1.18)
 
-                let rotZAcc = (desiredRotZ - body.rotZ) * 140.0 - body.rotZVel * (2.0 * sqrt(140.0) * 0.35)
+                let rotZAcc = (desiredRotZ - body.rotZ) * 140.0 - body.rotZVel * (2.0 * sqrt(140.0) * 0.42)
                 body.rotZVel += rotZAcc * dt
-                body.rotZ = clamp(body.rotZ + body.rotZVel * dt, -0.24, 0.24)
+                body.rotZ = clamp(body.rotZ + body.rotZVel * dt, -0.18, 0.18)
 
                 // 6. Elastic jelly squash & stretch spring
                 let velStretch = clamp(abs(body.vel.y) * 0.000095 - abs(body.vel.x) * 0.000075, -0.15, 0.18) * jellyStrength

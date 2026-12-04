@@ -181,10 +181,9 @@ public enum ReadmeAssetExporter {
         tempSettings.data.language = language
         tempSettings.data.waveTheme = (language == .zhHans) ? .classicBlue : .emeraldGreen
 
-        let panelW: CGFloat = 472
-        let contentH: CGFloat = 628
-        let titlebarH: CGFloat = 28
-        let totalH = contentH + titlebarH
+        let panelW: CGFloat = 676
+        let contentH: CGFloat = 596
+        let totalH = contentH
 
         let rootView = VitaBoardSettingsView(
             settings: tempSettings,
@@ -195,7 +194,7 @@ public enum ReadmeAssetExporter {
         )
         let hosting = NSHostingView(rootView: rootView)
         hosting.frame = CGRect(x: 0, y: 0, width: panelW, height: contentH)
-        hosting.appearance = NSAppearance(named: .aqua)
+        hosting.appearance = NSAppearance(named: .darkAqua)
 
         // Host temporarily in an offscreen borderless window so AppKit lays out real native controls crisply
         let offWindow = NSWindow(
@@ -204,7 +203,7 @@ public enum ReadmeAssetExporter {
             backing: .buffered,
             defer: false
         )
-        offWindow.appearance = NSAppearance(named: .aqua)
+        offWindow.appearance = NSAppearance(named: .darkAqua)
         offWindow.contentView = hosting
         hosting.layoutSubtreeIfNeeded()
         offWindow.displayIfNeeded()
@@ -238,18 +237,18 @@ public enum ReadmeAssetExporter {
 
         bgImage.draw(in: CGRect(x: 0, y: 0, width: outW, height: outH))
 
-        // Place floating window gracefully slightly right-of-center over the live grid
-        let winX: CGFloat = CGFloat(outW) * 0.50 - panelW * 0.16
+        // Place floating window gracefully centered slightly right over the live grid
+        let winX: CGFloat = CGFloat(outW) * 0.50 - panelW * 0.34
         let winY: CGFloat = (CGFloat(outH) - totalH) * 0.5
         let winRect = CGRect(x: winX, y: winY, width: panelW, height: totalH)
-        let cornerR: CGFloat = 12
+        let cornerR: CGFloat = 14
 
         // Crisp macOS floating panel shadow
         cg.saveGState()
-        cg.setShadow(offset: CGSize(width: 0, height: -18), blur: 48, color: NSColor.black.withAlphaComponent(0.45).cgColor)
+        cg.setShadow(offset: CGSize(width: 0, height: -20), blur: 52, color: NSColor.black.withAlphaComponent(0.52).cgColor)
         let windowPath = CGPath(roundedRect: winRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
         cg.addPath(windowPath)
-        cg.setFillColor(NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor)
+        cg.setFillColor(NSColor(calibratedWhite: 0.13, alpha: 0.94).cgColor)
         cg.fillPath()
         cg.restoreGState()
 
@@ -258,43 +257,25 @@ public enum ReadmeAssetExporter {
         cg.addPath(windowPath)
         cg.clip()
 
-        // Draw SwiftUI settings body
+        // Draw SwiftUI full-size-content settings body
         panelContentImg.draw(in: CGRect(x: winX, y: winY, width: panelW, height: contentH))
 
-        // Draw native macOS titlebar strip + traffic lights + localized title
-        let tbRect = CGRect(x: winX, y: winY + contentH, width: panelW, height: titlebarH)
-        cg.setFillColor(NSColor(calibratedWhite: 0.965, alpha: 1.0).cgColor)
-        cg.fill(tbRect)
-        cg.setFillColor(NSColor(calibratedWhite: 0.86, alpha: 1.0).cgColor)
-        cg.fill(CGRect(x: winX, y: winY + contentH, width: panelW, height: 1))
-
+        // Draw native macOS traffic lights integrated into top-left of sidebar
         let lights: [(CGFloat, NSColor)] = [
-            (18, NSColor(calibratedRed: 1.0, green: 0.37, blue: 0.34, alpha: 1)),
-            (38, NSColor(calibratedRed: 1.0, green: 0.74, blue: 0.18, alpha: 1)),
-            (58, NSColor(calibratedRed: 0.16, green: 0.79, blue: 0.25, alpha: 1))
+            (20, NSColor(calibratedRed: 1.0, green: 0.37, blue: 0.34, alpha: 1)),
+            (40, NSColor(calibratedRed: 1.0, green: 0.74, blue: 0.18, alpha: 1)),
+            (60, NSColor(calibratedRed: 0.16, green: 0.79, blue: 0.25, alpha: 1))
         ]
         for (lx, col) in lights {
             cg.setFillColor(col.cgColor)
-            cg.fillEllipse(in: CGRect(x: winX + lx - 6, y: winY + contentH + 8, width: 12, height: 12))
+            cg.fillEllipse(in: CGRect(x: winX + lx - 6, y: winY + contentH - 22, width: 12, height: 12))
         }
-
-        let titlePara = NSMutableParagraphStyle()
-        titlePara.alignment = .center
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: NSColor(calibratedWhite: 0.15, alpha: 1.0),
-            .paragraphStyle: titlePara
-        ]
-        let titleStr = tempSettings.l10n.settingsWindowTitle
-        NSAttributedString(string: titleStr, attributes: titleAttrs).draw(
-            in: CGRect(x: winX, y: winY + contentH + 5, width: panelW, height: 18)
-        )
 
         cg.restoreGState()
 
-        // Subtle 1px outer hairline border
+        // Subtle 1px outer glass rim border
         cg.addPath(windowPath)
-        cg.setStrokeColor(NSColor.black.withAlphaComponent(0.18).cgColor)
+        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.16).cgColor)
         cg.setLineWidth(1.0)
         cg.strokePath()
 
