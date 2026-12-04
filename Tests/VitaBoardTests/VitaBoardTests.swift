@@ -117,6 +117,8 @@ struct VitaBoardTests {
         #expect(sawFlyOut)
         #expect(maxZoomBlur > 0.25)
         #expect(dismissed)
+        #expect(engine.isHidden)
+        #expect(engine.buildRenderStates(viewportSize: viewport, settings: settings).isEmpty)
     }
 
     @Test("LayoutStore merges saved order with newly installed apps cleanly")
@@ -326,7 +328,11 @@ struct VitaBoardTests {
         #expect(sawRadialExpansion)
         #expect(sawLabelFadeAheadOfBubble)
         #expect(didComplete)
+        #expect(engine.isHidden)
         #expect(engine.backgroundAlpha == 0.0)
+        // Crucial regression check: calling buildRenderStates right after the final step must
+        // NEVER resurrect zoomed-out bubbles at alpha=1.0 over the transparent background!
+        #expect(engine.buildRenderStates(viewportSize: viewport, settings: settings).isEmpty)
 
         // Verify mid-dismiss interruption reverses smoothly without snapping backgroundAlpha back to 0
         engine.snapToSteadyState(page: 0, viewportSize: viewport, settings: settings)

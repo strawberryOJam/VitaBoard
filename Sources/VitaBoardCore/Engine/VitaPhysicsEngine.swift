@@ -108,6 +108,7 @@ public final class VitaPhysicsEngine {
     private var gyroSmooth: SIMD2<Double> = .zero
 
     // Entrance & dismissal state
+    public private(set) var isHidden: Bool = true
     public private(set) var isOpening: Bool = false
     public private(set) var isDismissing: Bool = false
     private var openElapsed: Double = 0.0
@@ -204,6 +205,7 @@ public final class VitaPhysicsEngine {
         draggingAppID = nil
         pressedAppID = nil
         hoveredAppID = nil
+        isHidden = false
         isDismissing = false
         dismissedViaLaunch = false
         pendingDismissFinishFrames = 0
@@ -271,8 +273,10 @@ public final class VitaPhysicsEngine {
         currentPage = min(max(0, page), max(0, pages - 1))
         scrollOffset = Double(currentPage)
         scrollVelocity = 0.0
+        isHidden = false
         isOpening = false
         isDismissing = false
+        pendingDismissFinishFrames = 0
         launchState = nil
         backgroundAlpha = 1.0
         uiChromeAlpha = 1.0
@@ -762,10 +766,18 @@ public final class VitaPhysicsEngine {
             backgroundAlpha = 0.0
             uiChromeAlpha = 0.0
             if pendingDismissFinishFrames == 0 {
+                isHidden = true
                 isDismissing = false
+                isOpening = false
                 launchState = nil
                 onDismissComplete?()
             }
+            return
+        }
+
+        if isHidden {
+            backgroundAlpha = 0.0
+            uiChromeAlpha = 0.0
             return
         }
 
@@ -1233,7 +1245,7 @@ public final class VitaPhysicsEngine {
             }
         }
 
-        if pendingDismissFinishFrames > 0 {
+        if isHidden || pendingDismissFinishFrames > 0 {
             return []
         }
 

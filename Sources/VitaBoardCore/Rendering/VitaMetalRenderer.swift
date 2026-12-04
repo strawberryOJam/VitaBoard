@@ -349,6 +349,11 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
         let snap = settings.data
         physics.step(dt: dt, viewportSize: viewportPts, settings: snap)
 
+        // If this step just completed hiding the board, skip presenting a post-dismiss drawable.
+        if physics.isHidden {
+            return
+        }
+
         guard let passDesc = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable,
               let cmd = commandQueue.makeCommandBuffer() else {
