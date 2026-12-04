@@ -1,0 +1,1347 @@
+import CoreGraphics
+import Foundation
+import simd
+
+public struct RipplePulse: Sendable {
+    public let center: CGPoint
+    public let startRadius: CGFloat
+    public let endRadius: CGFloat
+    public let progress: Float     // 0...1
+    public let intensity: Float
+}
+
+public struct BubbleRenderState: Sendable {
+    public let appID: String
+    public let globalIndex: Int
+    public let page: Int
+    public let screenCenter: CGPoint
+    public let radius: CGFloat
+    public let scale: Float
+    public let squashX: Float
+    public let squashY: Float
+    public let hoverGlow: Float
+    public let alpha: Float
+    public let labelAlpha: Float
+    public let rotX: Float
+    public let rotY: Float
+    public let rotZ: Float
+    public let shadowBoost: Float
+    public let zoomBlurAmount: Float
+    public let isDragging: Bool
+    public let isLaunching: Bool
+}
+
+public enum LaunchAnimationPhase: Equatable, Sendable {
+    case idle
+    case spinning(elapsed: Double, duration: Double)
+    case windUp(elapsed: Double, duration: Double)
+    case flyOut(elapsed: Double, duration: Double)
+    case fadingOutBackground(elapsed: Double, duration: Double)
+    case finished
+}
+
+public struct LaunchAnimationState: Sendable {
+    public let appIndex: Int
+    public let appID: String
+    public let startCenter: CGPoint
+    public var phase: LaunchAnimationPhase
+    public var bgFadeElapsed: Double
+    public var bgFadeStarted: Bool
+    public var playedFlyOutSound: Bool
+}
+
+@MainActor
+public final class VitaPhysicsEngine {
+    public struct BubbleBody {
+        public let appID: String
+        public var pos: SIMD2<Double>
+        public var vel: SIMD2<Double>
+        public var prevVel: SIMD2<Double>
+        public var scale: Double
+        public var scaleVel: Double
+        public var squash: Double        // >0 = vertical stretch, <0 = horizontal squish
+        public var squashVel: Double
+        public var hoverGlow: Double     // Smooth 0...1 luminous highlight aura
+
+        // True 3D underdamped pendulum angular springs (enables deep 40°+ tilt & multi-cycle rocking!)
+        public var rotX: Double
+        public var rotXVel: Double
+        public var rotY: Double
+        public var rotYVel: Double
+        public var rotZ: Double
+        public var rotZVel: Double
+
+        public var enterAlpha: Double    // Staggered fade-in during 3D zoom-in from behind camera
+        public var phaseOffset: Double
+        public var inertiaWeight: Double
+        public var initialized: Bool
+    }
+
+    private struct ActiveRipple {
+        var center: CGPoint
+        var startRadius: CGFloat
+        var endRadius: CGFloat
+        var elapsed: Double
+        var duration: Double
+        var intensity: Float
+    }
+
+    public private(set) var apps: [AppEntry] = []
+    public private(set) var currentPage: Int = 0
+    public private(set) var scrollOffset: Double = 0.0       // In continuous page units (0 ... pageCount-1)
+    public private(set) var scrollVelocity: Double = 0.0     // Pages per second
+    public private(set) var isActivelyScrolling: Bool = false
+
+    public private(set) var elapsedTime: Double = 0.0
+    public private(set) var backgroundAlpha: Float = 0.0
+    public private(set) var uiChromeAlpha: Float = 1.0       // Page dots alpha
+
+    /// Smoothly filtered pointer coordinates in [-1, 1] acting as virtual PS Vita gyroscope
+    public private(set) var gyroOffset: SIMD2<Float> = .zero
+    private var gyroSmooth: SIMD2<Double> = .zero
+
+    // Entrance & dismissal state
+    public private(set) var isOpening: Bool = false
+    public private(set) var isDismissing: Bool = false
+    private var openElapsed: Double = 0.0
+    private var dismissElapsed: Double = 0.0
+
+    // Hover, Pointer Velocity & Drag state
+    public private(set) var pointerLocation: CGPoint? = nil
+    private var lastPointerLocation: CGPoint? = nil
+    private var lastPointerTime: Double = 0.0
+    private var pointerVelocity: SIMD2<Double> = .zero
+    public private(set) var hoveredAppID: String? = nil
+    public private(set) var pressedAppID: String? = nil
+    public private(set) var draggingAppID: String? = nil
+    private var dragGrabOffset: CGPoint = .zero
+    private var dragCurrentPointer: CGPoint = .zero
+    private var edgeFlipCooldown: Double = 0.0
+
+    // Launch animation state
+    public private(set) var launchState: LaunchAnimationState? = nil
+
+    // Per-bubble spring states & active luminous tap ripples
+    private var bodies: [String: BubbleBody] = [:]
+    private var ripples: [ActiveRipple] = []
+
+    // Callbacks
+    public var onOrderChanged: (([AppEntry]) -> Void)?
+    public var onLaunchApp: ((AppEntry) -> Void)?
+    public var onDismissComplete: (() -> Void)?
+    public var onSoundEvent: ((VitaSoundEngine.Effect) -> Void)?
+
+    public init() {}
+
+    public func setApps(_ newApps: [AppEntry]) {
+        self.apps = newApps
+        var nextBodies: [String: BubbleBody] = [:]
+        for (idx, app) in newApps.enumerated() {
+            if let existing = bodies[app.id] {
+                nextBodies[app.id] = existing
+            } else {
+                let golden = (Double(idx) * 0.61803398875).truncatingRemainder(dividingBy: 1.0)
+                let hash = Double((idx * 2654435761) & 0xFFFF) / 65535.0
+                nextBodies[app.id] = BubbleBody(
+                    appID: app.id,
+                    pos: .zero,
+                    vel: .zero,
+                    prevVel: .zero,
+                    scale: 1.0,
+                    scaleVel: 0.0,
+                    squash: 0.0,
+                    squashVel: 0.0,
+                    hoverGlow: 0.0,
+                    rotX: 0.0,
+                    rotXVel: 0.0,
+                    rotY: 0.0,
+                    rotYVel: 0.0,
+                    rotZ: 0.0,
+                    rotZVel: 0.0,
+                    enterAlpha: 1.0,
+                    phaseOffset: golden * Double.pi * 2.0,
+                    inertiaWeight: 0.72 + hash * 0.56,
+                    initialized: false
+                )
+            }
+        }
+        bodies = nextBodies
+    }
+
+    /// PS Vita LiveArea 3D Zoom-In Entrance:
+    /// Bubbles start huge in foreground camera space (`~2.55x`, expanded radially outward) and rush
+    /// inward into the 4-5-4-5-4 grid with spring overshoot + lively 3D landing rock!
+    public func beginPresentation(viewportSize: CGSize, settings: VitaSettingsSnapshot) {
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let pages = metrics.pageCount(for: apps.count)
+        currentPage = min(max(0, currentPage), max(0, pages - 1))
+        scrollOffset = Double(currentPage)
+        scrollVelocity = 0.0
+        isActivelyScrolling = false
+        launchState = nil
+        draggingAppID = nil
+        pressedAppID = nil
+        hoveredAppID = nil
+        isDismissing = false
+        dismissElapsed = 0.0
+        isOpening = true
+        openElapsed = 0.0
+        backgroundAlpha = 0.0
+        uiChromeAlpha = 0.0
+        ripples.removeAll()
+
+        let center = SIMD2<Double>(Double(metrics.centerX), Double(metrics.centerY))
+        for (idx, app) in apps.enumerated() {
+            let geom = metrics.geometry(forGlobalIndex: idx)
+            let pageDelta = Double(geom.page) - scrollOffset
+            let target = SIMD2<Double>(
+                Double(geom.position.x),
+                Double(geom.position.y) + pageDelta * Double(metrics.pageHeight)
+            )
+            let fromCenter = target - center
+            // Start expanded radially outward in foreground camera space
+            let startPos = center + fromCenter * 2.35
+            let radialDir = simd_length(fromCenter) > 1.0 ? simd_normalize(fromCenter) : SIMD2<Double>(0, 1)
+
+            if var body = bodies[app.id] {
+                body.pos = startPos
+                body.vel = .zero
+                body.prevVel = .zero
+                body.scale = 2.55
+                body.scaleVel = -2.2
+                body.squash = 0.0
+                body.squashVel = 0.0
+                body.hoverGlow = 0.0
+                // Subtle 3D perspective sweep as bubbles zoom in from foreground
+                body.rotX = -radialDir.y * 0.16
+                body.rotXVel = radialDir.y * 0.9
+                body.rotY = radialDir.x * 0.16
+                body.rotYVel = -radialDir.x * 0.9
+                body.rotZ = 0.0
+                body.rotZVel = 0.0
+                body.enterAlpha = 0.0
+                body.initialized = true
+                bodies[app.id] = body
+            }
+        }
+
+        onSoundEvent?(.openBoard)
+    }
+
+    /// Snap directly into steady-state (used for deterministic offscreen verification renders).
+    public func snapToSteadyState(page: Int, viewportSize: CGSize, settings: VitaSettingsSnapshot) {
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let pages = metrics.pageCount(for: apps.count)
+        currentPage = min(max(0, page), max(0, pages - 1))
+        scrollOffset = Double(currentPage)
+        scrollVelocity = 0.0
+        isOpening = false
+        isDismissing = false
+        launchState = nil
+        backgroundAlpha = 1.0
+        uiChromeAlpha = 1.0
+        ripples.removeAll()
+        gyroSmooth = .zero
+        gyroOffset = .zero
+
+        for (idx, app) in apps.enumerated() {
+            let geom = metrics.geometry(forGlobalIndex: idx)
+            let pageDelta = Double(geom.page) - scrollOffset
+            let target = SIMD2<Double>(
+                Double(geom.position.x),
+                Double(geom.position.y) + pageDelta * Double(metrics.pageHeight)
+            )
+            if var body = bodies[app.id] {
+                body.pos = target
+                body.vel = .zero
+                body.prevVel = .zero
+                body.scale = 1.0
+                body.scaleVel = 0.0
+                body.squash = 0.0
+                body.squashVel = 0.0
+                body.hoverGlow = 0.0
+                body.rotX = 0.0
+                body.rotXVel = 0.0
+                body.rotY = 0.0
+                body.rotYVel = 0.0
+                body.rotZ = 0.0
+                body.rotZVel = 0.0
+                body.enterAlpha = 1.0
+                body.initialized = true
+                bodies[app.id] = body
+            }
+        }
+    }
+
+    public func beginDismiss() {
+        guard !isDismissing && launchState == nil else { return }
+        isOpening = false
+        isDismissing = true
+        dismissElapsed = 0.0
+        draggingAppID = nil
+        pressedAppID = nil
+        onSoundEvent?(.dismissBoard)
+    }
+
+    public func spawnRipple(at center: CGPoint, startRadius: CGFloat, endRadius: CGFloat, duration: Double = 0.62, intensity: Float = 0.85) {
+        ripples.append(ActiveRipple(
+            center: center,
+            startRadius: startRadius,
+            endRadius: endRadius,
+            elapsed: 0.0,
+            duration: duration,
+            intensity: intensity
+        ))
+        if ripples.count > 6 {
+            ripples.removeFirst()
+        }
+    }
+
+    public func activeRipples() -> [RipplePulse] {
+        ripples.map { r in
+            let p = Float(clamp(r.elapsed / max(0.001, r.duration), 0.0, 1.0))
+            return RipplePulse(
+                center: r.center,
+                startRadius: r.startRadius,
+                endRadius: r.endRadius,
+                progress: p,
+                intensity: r.intensity
+            )
+        }
+    }
+
+    // MARK: - Scrolling & Paging Input
+
+    public func jumpToPage(_ page: Int, viewportSize: CGSize, settings: VitaSettingsSnapshot) {
+        guard launchState == nil else { return }
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let maxPage = max(0, metrics.pageCount(for: apps.count) - 1)
+        let clamped = min(max(0, page), maxPage)
+        let delta = clamped - currentPage
+        if delta != 0 {
+            currentPage = clamped
+            let dir = Double(delta > 0 ? 1 : -1)
+            scrollVelocity += dir * 2.1
+            // Inject dramatic PS Vita 3D X-axis rocking kick across all bubbles on page flip!
+            injectScrollTiltKick(direction: dir, magnitude: 5.4 * settings.tiltAngleStrength)
+            onSoundEvent?(.pageTurn)
+        }
+        isActivelyScrolling = false
+    }
+
+    public func stepPage(delta: Int, viewportSize: CGSize, settings: VitaSettingsSnapshot) {
+        jumpToPage(currentPage + delta, viewportSize: viewportSize, settings: settings)
+    }
+
+    public func handleScroll(
+        deltaY: Double,
+        isTrackpadGesture: Bool,
+        gestureEnded: Bool,
+        viewportSize: CGSize,
+        settings: VitaSettingsSnapshot
+    ) {
+        guard launchState == nil && !isDismissing else { return }
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let maxPage = Double(max(0, metrics.pageCount(for: apps.count) - 1))
+
+        if isTrackpadGesture {
+            if gestureEnded {
+                isActivelyScrolling = false
+                let projected = scrollOffset + scrollVelocity * 0.17
+                let clamped = Int(min(max(0.0, projected.rounded()), maxPage))
+                if clamped != currentPage {
+                    currentPage = clamped
+                    onSoundEvent?(.pageTurn)
+                }
+            } else {
+                isActivelyScrolling = true
+                var pageDelta = -deltaY / max(Double(viewportSize.height) * 0.68, 240.0)
+                if (scrollOffset < 0 && pageDelta < 0) || (scrollOffset > maxPage && pageDelta > 0) {
+                    pageDelta *= 0.25
+                }
+                scrollOffset += pageDelta
+                scrollVelocity = scrollVelocity * 0.50 + (pageDelta * 60.0) * 0.50
+            }
+        } else {
+            if abs(deltaY) > 0.2 {
+                let dir = deltaY > 0 ? -1 : 1
+                let next = min(max(0, currentPage + dir), Int(maxPage))
+                if next != currentPage {
+                    currentPage = next
+                    scrollVelocity = Double(dir) * 2.8
+                    injectScrollTiltKick(direction: Double(dir), magnitude: 6.2 * settings.tiltAngleStrength)
+                    onSoundEvent?(.pageTurn)
+                } else {
+                    // Rubber-band bounce nudge + rocking wobble at boundary!
+                    scrollVelocity = Double(dir) * 1.35
+                    injectScrollTiltKick(direction: Double(dir), magnitude: 3.6 * settings.tiltAngleStrength)
+                }
+                isActivelyScrolling = false
+            }
+        }
+    }
+
+    private func injectScrollTiltKick(direction: Double, magnitude: Double) {
+        // Sign matches motionTiltX / scrollDirectTiltX:
+        // direction > 0 (scrolling down -> bubbles move upward, vel.y < 0) kicks negative rotX!
+        for app in apps {
+            if var body = bodies[app.id] {
+                body.rotXVel += -direction * magnitude * (0.92 + 0.16 * body.inertiaWeight)
+                body.squashVel += 1.4
+                bodies[app.id] = body
+            }
+        }
+    }
+
+    // MARK: - Pointer, Hover 3D Wobble, Drag & Click Input
+
+    public func handlePointerMoved(to point: CGPoint, viewportSize: CGSize, settings: VitaSettingsSnapshot) {
+        // Measure instantaneous cursor velocity for realistic finger-flick 3D hover rocking!
+        let now = elapsedTime
+        if let prev = lastPointerLocation {
+            let dt = max(1.0 / 120.0, min(0.08, now - lastPointerTime))
+            let vx = Double(point.x - prev.x) / dt
+            let vy = Double(point.y - prev.y) / dt
+            pointerVelocity = pointerVelocity * 0.45 + SIMD2<Double>(vx, vy) * 0.55
+        }
+        lastPointerLocation = point
+        lastPointerTime = now
+        pointerLocation = point
+
+        guard launchState == nil && draggingAppID == nil else { return }
+
+        let hit = hitTestBubble(at: point, viewportSize: viewportSize, settings: settings)
+        let newHover = hit?.appID
+        let hoverWobble = settings.hoverWobbleStrength
+
+        if newHover != hoveredAppID {
+            // Subtle tail rock when cursor leaves previous bubble
+            if let oldID = hoveredAppID, hoverWobble > 0.01, var oldBody = bodies[oldID] {
+                oldBody.rotYVel += clamp(pointerVelocity.x * 0.0028, -4.5, 4.5) * hoverWobble
+                oldBody.rotXVel += clamp(-pointerVelocity.y * 0.0028, -4.5, 4.5) * hoverWobble
+                bodies[oldID] = oldBody
+            }
+
+            hoveredAppID = newHover
+
+            if let id = newHover, let hitCenter = hit?.center, var body = bodies[id] {
+                // REAL PS VITA HOVER IMPACT WOBBLE!!
+                // Touching/entering a bubble kicks its 3D angular pendulum spring sharply from the contact edge,
+                // causing a crisp, unmistakable 2-3 cycle 3D glass wobble!
+                let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+                let relX = clamp(Double(point.x - hitCenter.x) / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
+                let relY = clamp(Double(point.y - hitCenter.y) / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
+
+                // Combine entry-edge press torque + cursor swipe momentum for unmistakable vivid 3D wobble!
+                let swipeTorqueY = clamp(pointerVelocity.x * 0.0065, -9.5, 9.5)
+                let swipeTorqueX = clamp(-pointerVelocity.y * 0.0065, -9.5, 9.5)
+                let edgeTorqueY = relX * 8.2
+                let edgeTorqueX = -relY * 8.2
+
+                let baseRock = (abs(swipeTorqueX) + abs(swipeTorqueY) < 2.5) ? 4.8 : 0.0
+                body.rotYVel += (edgeTorqueY + swipeTorqueY + (relX >= 0 ? baseRock : -baseRock)) * hoverWobble
+                body.rotXVel += (edgeTorqueX + swipeTorqueX + (relY >= 0 ? -baseRock * 0.75 : baseRock * 0.75)) * hoverWobble
+                body.rotZVel += clamp((relX * -relY) * 2.2, -2.0, 2.0) * hoverWobble
+
+                body.scaleVel += 1.75 * settings.hoverMagneticStrength
+                body.squashVel += 2.2 * settings.jellySquashStrength
+                bodies[id] = body
+                onSoundEvent?(.hoverTick)
+            }
+        } else if let id = newHover, hoverWobble > 0.01, var body = bodies[id] {
+            // While moving mouse ON TOP of a bubble, cursor motion continuously excites lively 3D rocking!
+            let speed = simd_length(pointerVelocity)
+            if speed > 22.0 {
+                body.rotYVel += clamp(pointerVelocity.x * 0.0012, -3.2, 3.2) * hoverWobble
+                body.rotXVel += clamp(-pointerVelocity.y * 0.0012, -3.2, 3.2) * hoverWobble
+                bodies[id] = body
+            }
+        }
+    }
+
+    public func handleMouseDown(at point: CGPoint, viewportSize: CGSize, settings: VitaSettingsSnapshot) -> Bool {
+        guard launchState == nil && !isDismissing else { return false }
+        pointerLocation = point
+
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let totalPages = metrics.pageCount(for: apps.count)
+
+        if let dotPage = metrics.hitTestDot(at: point, totalPages: totalPages) {
+            let dotPos = metrics.dotCenter(pageIndex: dotPage, totalPages: totalPages)
+            spawnRipple(at: dotPos, startRadius: 4, endRadius: 46, duration: 0.45, intensity: 0.72)
+            jumpToPage(dotPage, viewportSize: viewportSize, settings: settings)
+            return true
+        }
+
+        if let hit = hitTestBubble(at: point, viewportSize: viewportSize, settings: settings) {
+            pressedAppID = hit.appID
+            dragGrabOffset = CGPoint(x: hit.center.x - point.x, y: hit.center.y - point.y)
+            dragCurrentPointer = point
+
+            // Pressing down on an edge tilts & squishes the glass coin under your finger!
+            if var body = bodies[hit.appID] {
+                let relX = clamp(Double(point.x - hit.center.x) / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
+                let relY = clamp(Double(point.y - hit.center.y) / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
+                body.rotYVel += relX * 6.0 * settings.hoverWobbleStrength
+                body.rotXVel -= relY * 6.0 * settings.hoverWobbleStrength
+                body.squashVel -= 4.2 * settings.jellySquashStrength
+                body.scaleVel -= 1.8
+                bodies[hit.appID] = body
+            }
+            return true
+        }
+
+        return false
+    }
+
+    public func handleMouseDragged(to point: CGPoint, startPoint: CGPoint, viewportSize: CGSize, settings: VitaSettingsSnapshot) {
+        guard launchState == nil && !isDismissing else { return }
+        pointerLocation = point
+        dragCurrentPointer = point
+
+        if draggingAppID == nil, let pressed = pressedAppID {
+            let dist = hypot(point.x - startPoint.x, point.y - startPoint.y)
+            if dist > 6.5 {
+                draggingAppID = pressed
+                edgeFlipCooldown = 0.0
+                if var body = bodies[pressed] {
+                    body.squashVel += 3.6 * settings.jellySquashStrength
+                    body.scaleVel += 2.6
+                    bodies[pressed] = body
+                }
+                onSoundEvent?(.bubblePick)
+            }
+        }
+
+        guard let dragID = draggingAppID else { return }
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let totalPages = metrics.pageCount(for: apps.count)
+
+        if edgeFlipCooldown <= 0 {
+            if point.y < viewportSize.height * 0.075 && currentPage > 0 {
+                currentPage -= 1
+                edgeFlipCooldown = 0.62
+                injectScrollTiltKick(direction: -1.0, magnitude: 5.0 * settings.tiltAngleStrength)
+                onSoundEvent?(.pageTurn)
+            } else if point.y > viewportSize.height * 0.925 && currentPage < totalPages - 1 {
+                currentPage += 1
+                edgeFlipCooldown = 0.62
+                injectScrollTiltKick(direction: 1.0, magnitude: 5.0 * settings.tiltAngleStrength)
+                onSoundEvent?(.pageTurn)
+            }
+        }
+
+        let draggedCenter = CGPoint(x: point.x + dragGrabOffset.x, y: point.y + dragGrabOffset.y)
+        guard let targetIdx = metrics.nearestIndex(to: draggedCenter, onPage: currentPage, totalItems: apps.count),
+              let currentIdx = apps.firstIndex(where: { $0.id == dragID }),
+              targetIdx != currentIdx else {
+            return
+        }
+
+        let moved = apps.remove(at: currentIdx)
+        apps.insert(moved, at: targetIdx)
+        onOrderChanged?(apps)
+    }
+
+    public func handleMouseUp(at point: CGPoint, viewportSize: CGSize, settings: VitaSettingsSnapshot) {
+        pointerLocation = point
+        let wasDraggingID = draggingAppID
+        defer {
+            pressedAppID = nil
+            draggingAppID = nil
+        }
+
+        guard launchState == nil && !isDismissing else { return }
+
+        if let droppedID = wasDraggingID {
+            if var body = bodies[droppedID] {
+                body.squashVel -= 4.8 * settings.jellySquashStrength
+                body.scaleVel -= 1.4
+                // Release imparts a crisp 3D wobble settle into the slot!
+                body.rotYVel += clamp(body.vel.x * 0.004, -5.5, 5.5) * settings.tiltAngleStrength
+                body.rotXVel += clamp(-body.vel.y * 0.004, -5.5, 5.5) * settings.tiltAngleStrength
+                bodies[droppedID] = body
+                let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+                spawnRipple(
+                    at: CGPoint(x: body.pos.x, y: body.pos.y),
+                    startRadius: metrics.bubbleRadius * 0.8,
+                    endRadius: metrics.bubbleRadius * 2.1,
+                    duration: 0.48,
+                    intensity: 0.52
+                )
+            }
+            onSoundEvent?(.bubbleDrop)
+            return
+        }
+
+        if let pressed = pressedAppID,
+           let hit = hitTestBubble(at: point, viewportSize: viewportSize, settings: settings),
+           hit.appID == pressed,
+           let appIdx = apps.firstIndex(where: { $0.id == pressed }) {
+            let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+            triggerLaunch(appIndex: appIdx, startCenter: hit.center, bubbleRadius: metrics.bubbleRadius, settings: settings)
+        }
+    }
+
+    public func triggerLaunch(
+        appIndex: Int,
+        startCenter: CGPoint,
+        bubbleRadius: CGFloat = 60,
+        settings: VitaSettingsSnapshot
+    ) {
+        guard apps.indices.contains(appIndex) else { return }
+        let app = apps[appIndex]
+        let speed = max(0.20, settings.openSpeed)
+        let spins = max(0, settings.openSpins)
+        let spinDuration = (0.36 + 0.25 * Double(max(1, spins))) / speed
+
+        launchState = LaunchAnimationState(
+            appIndex: appIndex,
+            appID: app.id,
+            startCenter: startCenter,
+            phase: .spinning(elapsed: 0.0, duration: spinDuration),
+            bgFadeElapsed: 0.0,
+            bgFadeStarted: false,
+            playedFlyOutSound: false
+        )
+
+        spawnRipple(
+            at: startCenter,
+            startRadius: bubbleRadius * 0.72,
+            endRadius: bubbleRadius * 4.4,
+            duration: 0.65 / min(1.5, speed),
+            intensity: 0.92
+        )
+
+        onSoundEvent?(.bubbleLaunch)
+        onLaunchApp?(app)
+    }
+
+    public func forceLaunchPreview(
+        appIndex: Int,
+        phase: LaunchAnimationPhase,
+        bgAlpha: Float,
+        viewportSize: CGSize,
+        settings: VitaSettingsSnapshot
+    ) {
+        snapToSteadyState(page: 0, viewportSize: viewportSize, settings: settings)
+        guard apps.indices.contains(appIndex) else { return }
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let geom = metrics.geometry(forGlobalIndex: appIndex)
+        launchState = LaunchAnimationState(
+            appIndex: appIndex,
+            appID: apps[appIndex].id,
+            startCenter: geom.position,
+            phase: phase,
+            bgFadeElapsed: 0,
+            bgFadeStarted: bgAlpha < 1.0,
+            playedFlyOutSound: true
+        )
+        backgroundAlpha = bgAlpha
+        uiChromeAlpha = 0.0
+    }
+
+    public func hitTestBubble(at point: CGPoint, viewportSize: CGSize, settings: VitaSettingsSnapshot) -> (appID: String, center: CGPoint)? {
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let hitRadius = metrics.bubbleRadius * 1.14
+
+        for (idx, app) in apps.enumerated() {
+            let geom = metrics.geometry(forGlobalIndex: idx)
+            guard abs(Double(geom.page) - scrollOffset) <= 1.2 else { continue }
+            let center: CGPoint
+            if let body = bodies[app.id], body.initialized {
+                center = CGPoint(x: body.pos.x, y: body.pos.y)
+            } else {
+                let pageDelta = Double(geom.page) - scrollOffset
+                center = CGPoint(x: geom.position.x, y: geom.position.y + CGFloat(pageDelta) * metrics.pageHeight)
+            }
+            let dx = point.x - center.x
+            let dy = point.y - center.y
+            if dx * dx + dy * dy <= hitRadius * hitRadius {
+                return (app.id, center)
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Frame Simulation Step (120Hz Linear + 3D Angular Pendulum Springs)
+
+    public func step(dt rawDT: Double, viewportSize: CGSize, settings: VitaSettingsSnapshot) {
+        let dt = min(max(rawDT, 1.0 / 240.0), 1.0 / 24.0)
+        elapsedTime += dt
+        if edgeFlipCooldown > 0 { edgeFlipCooldown -= dt }
+
+        // Decay instantaneous pointer velocity cleanly when mouse pauses
+        pointerVelocity *= pow(0.001, dt)
+
+        // Advance luminous ripple rings
+        for i in ripples.indices.reversed() {
+            ripples[i].elapsed += dt
+            if ripples[i].elapsed >= ripples[i].duration {
+                ripples.remove(at: i)
+            }
+        }
+
+        // Smooth virtual gyroscope from cursor position
+        let targetGyro: SIMD2<Double>
+        if let ptr = pointerLocation, viewportSize.width > 1, viewportSize.height > 1 {
+            let nx = clamp((Double(ptr.x) / Double(viewportSize.width)) * 2.0 - 1.0, -1.0, 1.0)
+            let ny = clamp((Double(ptr.y) / Double(viewportSize.height)) * 2.0 - 1.0, -1.0, 1.0)
+            targetGyro = SIMD2<Double>(nx, ny)
+        } else {
+            targetGyro = .zero
+        }
+        gyroSmooth += (targetGyro - gyroSmooth) * min(1.0, dt * 6.5)
+        gyroOffset = SIMD2<Float>(Float(gyroSmooth.x), Float(gyroSmooth.y))
+
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let maxPage = Double(max(0, metrics.pageCount(for: apps.count) - 1))
+
+        // 1. Page scroll spring
+        if !isActivelyScrolling && launchState == nil {
+            let targetPage = min(max(0.0, Double(currentPage)), maxPage)
+            let k = settings.pageSnapStiffness
+            let c = 2.0 * sqrt(k) * 0.80
+            let disp = scrollOffset - targetPage
+            let acc = -k * disp - c * scrollVelocity
+            scrollVelocity += acc * dt
+            scrollOffset += scrollVelocity * dt
+
+            if abs(disp) < 0.0004 && abs(scrollVelocity) < 0.0018 {
+                scrollOffset = targetPage
+                scrollVelocity = 0.0
+            }
+        }
+
+        // 2. Entrance / dismissal envelope
+        if isOpening {
+            openElapsed += dt * settings.enterSpeed
+            let fadeInDur = max(0.14, settings.backgroundFadeDuration * 0.60)
+            let t = min(1.0, openElapsed / fadeInDur)
+            backgroundAlpha = Float(smoothstep(0.0, 1.0, t))
+            uiChromeAlpha = backgroundAlpha
+            if openElapsed >= 1.15 {
+                isOpening = false
+                backgroundAlpha = 1.0
+                uiChromeAlpha = 1.0
+            }
+        } else if isDismissing {
+            dismissElapsed += dt
+            let dur = max(0.12, settings.backgroundFadeDuration * 0.65)
+            let t = min(1.0, dismissElapsed / dur)
+            backgroundAlpha = Float(1.0 - smoothstep(0.0, 1.0, t))
+            uiChromeAlpha = backgroundAlpha
+            if t >= 1.0 {
+                isDismissing = false
+                backgroundAlpha = 0.0
+                uiChromeAlpha = 0.0
+                onDismissComplete?()
+                return
+            }
+        }
+
+        // 3. Advance 4-phase app launch state machine
+        if var launch = launchState {
+            let speed = max(0.20, settings.openSpeed)
+            let bgFadeDur = max(0.08, settings.backgroundFadeDuration)
+
+            switch launch.phase {
+            case .idle:
+                break
+            case .spinning(let elapsed, let duration):
+                let next = elapsed + dt
+                if next >= duration {
+                    if settings.windUpBeforeFlyOut > 0.01 {
+                        launch.phase = .windUp(elapsed: 0.0, duration: 0.25 / speed)
+                    } else {
+                        launch.phase = .flyOut(elapsed: 0.0, duration: 0.40 / speed)
+                        if !launch.playedFlyOutSound {
+                            launch.playedFlyOutSound = true
+                            onSoundEvent?(.flyOutWhoosh)
+                        }
+                    }
+                } else {
+                    launch.phase = .spinning(elapsed: next, duration: duration)
+                }
+            case .windUp(let elapsed, let duration):
+                let next = elapsed + dt
+                if next >= duration {
+                    launch.phase = .flyOut(elapsed: 0.0, duration: 0.40 / speed)
+                    if !launch.playedFlyOutSound {
+                        launch.playedFlyOutSound = true
+                        onSoundEvent?(.flyOutWhoosh)
+                    }
+                } else {
+                    launch.phase = .windUp(elapsed: next, duration: duration)
+                }
+            case .flyOut(let elapsed, let duration):
+                let next = elapsed + dt
+                let progress = min(1.0, next / max(0.001, duration))
+                if progress >= settings.flyOutFadeStart * 0.65 {
+                    launch.bgFadeStarted = true
+                }
+                if next >= duration {
+                    launch.bgFadeStarted = true
+                    launch.phase = .fadingOutBackground(elapsed: 0.0, duration: bgFadeDur)
+                } else {
+                    launch.phase = .flyOut(elapsed: next, duration: duration)
+                }
+            case .fadingOutBackground:
+                launch.bgFadeStarted = true
+            case .finished:
+                break
+            }
+
+            if launch.bgFadeStarted {
+                launch.bgFadeElapsed += dt
+                let bgT = min(1.0, launch.bgFadeElapsed / bgFadeDur)
+                backgroundAlpha = Float(1.0 - smoothstep(0.0, 1.0, bgT))
+            }
+            uiChromeAlpha = max(0.0, uiChromeAlpha - Float(dt * 6.5 * speed))
+
+            let isBubbleDone: Bool
+            switch launch.phase {
+            case .fadingOutBackground, .finished:
+                isBubbleDone = true
+            default:
+                isBubbleDone = false
+            }
+
+            if isBubbleDone && backgroundAlpha <= 0.001 {
+                launch.phase = .finished
+                launchState = nil
+                onDismissComplete?()
+                return
+            } else {
+                launchState = launch
+            }
+        }
+
+        // 4. Per-bubble Linear + TRUE 3D Angular Pendulum Spring Integration!
+        let enterK = settings.enterSpringStiffness
+        let enterDamp = settings.enterOvershootDamping
+        let followK = settings.bubbleFollowStiffness
+        let followDamp = settings.bubbleFollowDamping
+
+        let inertiaStrength = settings.scrollInertiaStrength
+        let tiltStrength = settings.tiltAngleStrength
+        let wobbleDampRatio = clamp(settings.wobbleDamping, 0.10, 0.90)
+        let hoverWobble = settings.hoverWobbleStrength
+        let ambientAmp = settings.ambientFloatAmount * 3.8
+        let hoverStrength = settings.hoverMagneticStrength
+        let jellyStrength = settings.jellySquashStrength
+        let ripplePushStrength = settings.neighborRipplePush
+        let cascadeStrength = settings.rowCascadeLag
+        let gyroStrength = settings.gyroParallaxStrength
+
+        // Angular pendulum spring constants:
+        // Low damping (default 0.24) lets every glass disc visibly rock 2-3 cycles after every scroll, drag, or hover!
+        let angK: Double = 148.0
+        let angC: Double = 2.0 * sqrt(angK) * wobbleDampRatio
+
+        let activeSourcePos: SIMD2<Double>?
+        let activeSourceID: String?
+        if let dragID = draggingAppID, let dragBody = bodies[dragID] {
+            activeSourcePos = dragBody.pos
+            activeSourceID = dragID
+        } else if let hovID = hoveredAppID, let hovBody = bodies[hovID] {
+            activeSourcePos = hovBody.pos
+            activeSourceID = hovID
+        } else {
+            activeSourcePos = nil
+            activeSourceID = nil
+        }
+
+        let numRows = max(1, metrics.pattern.rowCounts.count)
+        let centerPt = SIMD2<Double>(Double(metrics.centerX), Double(metrics.centerY))
+
+        for (idx, app) in apps.enumerated() {
+            let geom = metrics.geometry(forGlobalIndex: idx)
+            let pageDelta = Double(geom.page) - scrollOffset
+            let pagePitch = Double(metrics.pageHeight) * 1.02
+
+            let gyroShift = SIMD2<Double>(
+                -gyroSmooth.x * 10.0 * gyroStrength,
+                -gyroSmooth.y * 7.5 * gyroStrength
+            )
+            let baseTarget = SIMD2<Double>(
+                Double(geom.position.x),
+                Double(geom.position.y) + pageDelta * pagePitch
+            ) + gyroShift
+
+            guard var body = bodies[app.id] else { continue }
+
+            if !body.initialized {
+                body.pos = baseTarget
+                body.vel = .zero
+                body.prevVel = .zero
+                body.scale = 1.0
+                body.scaleVel = 0.0
+                body.squash = 0.0
+                body.squashVel = 0.0
+                body.hoverGlow = 0.0
+                body.enterAlpha = 1.0
+                body.initialized = true
+            }
+
+            if app.id == draggingAppID {
+                let dragTarget = SIMD2<Double>(
+                    Double(dragCurrentPointer.x + dragGrabOffset.x),
+                    Double(dragCurrentPointer.y + dragGrabOffset.y)
+                )
+                let k = 620.0
+                let c = 2.0 * sqrt(k) * 0.76
+                let acc = (dragTarget - body.pos) * k - body.vel * c
+                body.vel += acc * dt
+                body.pos += body.vel * dt
+
+                // Held/dragged bubble lifts prominently (`1.18x`)
+                let sAcc = (1.18 - body.scale) * 340.0 - body.scaleVel * 23.0
+                body.scaleVel += sAcc * dt
+                body.scale += body.scaleVel * dt
+
+                // Dramatic 3D glass coin pendulum swing up to ±52° (0.90 rad) while dragging
+                let linAcc = (body.vel - body.prevVel) / dt
+                body.prevVel = body.vel
+                let dragTargetRotY = clamp((body.vel.x * 0.00072 + linAcc.x * 0.000035) * tiltStrength, -0.90, 0.90)
+                let dragTargetRotX = clamp((-body.vel.y * 0.00072 - linAcc.y * 0.000035) * tiltStrength, -0.90, 0.90)
+                let dragTargetRotZ = clamp(body.vel.x * 0.00014 * tiltStrength, -0.18, 0.18)
+
+                let dragAngK = 175.0
+                let dragAngC = 2.0 * sqrt(dragAngK) * max(0.22, wobbleDampRatio * 1.1)
+                body.rotXVel += ((dragTargetRotX - body.rotX) * dragAngK - body.rotXVel * dragAngC) * dt
+                body.rotX = clamp(body.rotX + body.rotXVel * dt, -0.96, 0.96)
+                body.rotYVel += ((dragTargetRotY - body.rotY) * dragAngK - body.rotYVel * dragAngC) * dt
+                body.rotY = clamp(body.rotY + body.rotYVel * dt, -0.96, 0.96)
+                body.rotZVel += ((dragTargetRotZ - body.rotZ) * 160.0 - body.rotZVel * 12.0) * dt
+                body.rotZ = clamp(body.rotZ + body.rotZVel * dt, -0.24, 0.24)
+
+                let dragStretchTarget = clamp((abs(body.vel.y) - abs(body.vel.x)) * 0.00014 * jellyStrength, -0.14, 0.14)
+                let qAcc = (dragStretchTarget - body.squash) * 340.0 - body.squashVel * 13.5
+                body.squashVel += qAcc * dt
+                body.squash += body.squashVel * dt
+                body.hoverGlow += (1.0 - body.hoverGlow) * min(1.0, dt * 14.0)
+                body.enterAlpha = 1.0
+            } else {
+                // 1. Multi-harmonic organic Lissajous buoyancy + subtle alive breathing
+                let tPhase = elapsedTime + body.phaseOffset
+                let floatX = (sin(tPhase * 1.18) * 0.68 + sin(tPhase * 0.63 + 1.4) * 0.32) * ambientAmp
+                let floatY = (cos(tPhase * 0.96 + 0.5) * 0.70 + sin(tPhase * 1.52) * 0.30) * ambientAmp * 1.18
+                let breathScale = 1.0 + sin(tPhase * 1.35) * 0.015 * settings.ambientFloatAmount
+                let idleRockX = sin(tPhase * 0.92 + 0.4) * 0.055 * settings.ambientFloatAmount
+                let idleRockY = cos(tPhase * 0.78 + 1.1) * 0.055 * settings.ambientFloatAmount
+                let idleRollZ = sin(tPhase * 0.85) * 0.024 * settings.ambientFloatAmount
+
+                // 2. Hover magnetic lift + lively 3D balance-board tilt under cursor!
+                var hoverOffset = SIMD2<Double>.zero
+                var targetScale = breathScale
+                var targetRotX = idleRockX - gyroSmooth.y * 0.12 * gyroStrength
+                var targetRotY = idleRockY + gyroSmooth.x * 0.14 * gyroStrength
+                var targetHoverGlow = 0.0
+
+                if let ptr = pointerLocation, abs(pageDelta) < 0.65, launchState == nil, !isOpening {
+                    let dx = Double(ptr.x) - baseTarget.x
+                    let dy = Double(ptr.y) - baseTarget.y
+                    let dist = hypot(dx, dy)
+                    let influenceR = Double(metrics.bubbleRadius) * 2.55
+                    if dist < influenceR && dist > 0.001 {
+                        let w = pow(1.0 - dist / influenceR, 1.80) * hoverStrength
+                        hoverOffset = SIMD2<Double>(dx, dy) * (0.095 * w)
+                        let isDirectHover = (app.id == hoveredAppID || dist < Double(metrics.bubbleRadius) * 1.16)
+
+                        if app.id == pressedAppID {
+                            targetScale = 1.12 // Hold swell right before drag
+                            targetHoverGlow = 0.95
+                        } else if isDirectHover {
+                            targetScale = breathScale * (1.0 + 0.105 * hoverStrength)
+                            targetHoverGlow = 1.0
+                            // Vivid 3D balance-board tilt (up to ±34°) + playful alive wobble while hovered!
+                            let relX = clamp(dx / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
+                            let relY = clamp(dy / max(1.0, Double(metrics.bubbleRadius)), -1.0, 1.0)
+                            let aliveWobbleX = sin(elapsedTime * 4.6 + body.phaseOffset) * 0.10 * hoverWobble
+                            let aliveWobbleY = cos(elapsedTime * 3.9 + body.phaseOffset) * 0.10 * hoverWobble
+                            targetRotY += (relX * 0.58 * hoverWobble) + aliveWobbleY
+                            targetRotX += (-relY * 0.58 * hoverWobble) + aliveWobbleX
+                        } else {
+                            targetHoverGlow = w * 0.28
+                            targetRotY += clamp((dx / Double(metrics.bubbleRadius)) * 0.18 * w * hoverWobble, -0.25, 0.25)
+                            targetRotX += clamp((-dy / Double(metrics.bubbleRadius)) * 0.18 * w * hoverWobble, -0.25, 0.25)
+                        }
+                    }
+                }
+
+                // 3. Buoyant neighbor water-repulsion ripple when another bubble is hovered or dragged
+                var neighborPush = SIMD2<Double>.zero
+                if let srcPos = activeSourcePos,
+                   let srcID = activeSourceID,
+                   srcID != app.id,
+                   ripplePushStrength > 0.01,
+                   abs(pageDelta) < 0.7 {
+                    let away = baseTarget - srcPos
+                    let dist = simd_length(away)
+                    let pushRadius = Double(metrics.colPitch) * (draggingAppID != nil ? 1.85 : 1.45)
+                    if dist > 1.0 && dist < pushRadius {
+                        let falloff = pow(1.0 - dist / pushRadius, 2.0)
+                        let mag = (draggingAppID != nil ? 22.0 : 10.0) * falloff * ripplePushStrength
+                        let dir = away / dist
+                        neighborPush = dir * mag
+                        targetRotY += dir.x * 0.22 * falloff * ripplePushStrength
+                        targetRotX -= dir.y * 0.22 * falloff * ripplePushStrength
+                    }
+                }
+
+                // 4. Harmonious row-staggered Vita wave cascade (keeps honeycomb rows crisp & clean)
+                let rowNorm = Double(geom.row) / Double(max(1, numRows - 1))
+                let directionalRowOrder = scrollVelocity >= 0 ? rowNorm : (1.0 - rowNorm)
+                // Tight per-bubble variance (0.94..1.06) preserves crisp staggered rows while trailing rows gently cascade!
+                let tightBubbleWeight = 0.94 + (body.inertiaWeight - 0.72) * 0.22
+                let cascadeFactor = 0.80 + directionalRowOrder * 0.36 * cascadeStrength
+                let lagY = -scrollVelocity * pagePitch * 0.024 * inertiaStrength * tightBubbleWeight * cascadeFactor
+
+                let target: SIMD2<Double>
+                let desiredScale: Double
+
+                if isOpening {
+                    let distFromCenter = simd_length(SIMD2<Double>(Double(geom.position.x), Double(geom.position.y)) - centerPt)
+                    let maxDist = max(1.0, hypot(Double(viewportSize.width) * 0.45, Double(viewportSize.height) * 0.45))
+                    let staggerDelay = (distFromCenter / maxDist) * 0.12 / max(0.25, settings.enterSpeed)
+
+                    if openElapsed >= staggerDelay {
+                        target = baseTarget + SIMD2<Double>(floatX, floatY)
+                        desiredScale = targetScale
+                        body.enterAlpha = min(1.0, body.enterAlpha + dt * 9.5 * settings.enterSpeed)
+                    } else {
+                        target = body.pos
+                        desiredScale = 2.55
+                        body.enterAlpha = 0.0
+                    }
+                } else {
+                    target = baseTarget + SIMD2<Double>(floatX, floatY + lagY) + hoverOffset + neighborPush
+                    desiredScale = isDismissing ? 1.35 : targetScale
+                    body.enterAlpha = 1.0
+                }
+
+                // Crisp uniform spring stiffness keeps rows aligned cleanly during vertical paging!
+                let k = isOpening ? enterK : (followK * (1.04 - 0.08 * (body.inertiaWeight - 0.72)))
+                let dRatio = isOpening ? enterDamp : followDamp
+                let c = 2.0 * sqrt(max(10.0, k)) * dRatio
+
+                let acc = (target - body.pos) * k - body.vel * c
+                body.vel += acc * dt
+                body.pos += body.vel * dt
+
+                // 5. TRUE 3D PENDULUM ANGULAR SPRING DRIVEN BY REAL VELOCITY + ACCELERATION
+                // Produces ~40-45° 3D tilt showing the beveled glass rim during scroll,
+                // while keeping Enter zoom-in graceful (~15-22°).
+                let linAcc = (body.vel - body.prevVel) / dt
+                body.prevVel = body.vel
+
+                let openTiltAtten = isOpening ? 0.24 : 1.0
+                let motionTiltX = clamp((body.vel.y * 0.00052 + linAcc.y * 0.000024) * tiltStrength * openTiltAtten, -0.88, 0.88)
+                let motionTiltY = clamp((body.vel.x * 0.00068 + linAcc.x * 0.000030) * tiltStrength * openTiltAtten, -0.88, 0.88)
+                let scrollDirectTiltX = clamp(-scrollVelocity * 0.44 * tiltStrength, -0.86, 0.86)
+
+                let desiredRotX = clamp(targetRotX + motionTiltX + scrollDirectTiltX, -0.92, 0.92)
+                let desiredRotY = clamp(targetRotY + motionTiltY, -0.92, 0.92)
+                let desiredRotZ = clamp(idleRollZ + body.vel.x * 0.00009 * tiltStrength * openTiltAtten, -0.18, 0.18)
+
+                // Integrate underdamped 3D pendulum angular springs!
+                let rotXAcc = (desiredRotX - body.rotX) * angK - body.rotXVel * angC
+                body.rotXVel += rotXAcc * dt
+                body.rotX = clamp(body.rotX + body.rotXVel * dt, -0.98, 0.98)
+
+                let rotYAcc = (desiredRotY - body.rotY) * angK - body.rotYVel * angC
+                body.rotYVel += rotYAcc * dt
+                body.rotY = clamp(body.rotY + body.rotYVel * dt, -0.98, 0.98)
+
+                let rotZAcc = (desiredRotZ - body.rotZ) * 140.0 - body.rotZVel * (2.0 * sqrt(140.0) * 0.35)
+                body.rotZVel += rotZAcc * dt
+                body.rotZ = clamp(body.rotZ + body.rotZVel * dt, -0.24, 0.24)
+
+                // 6. Elastic jelly squash & stretch spring
+                let velStretch = clamp(abs(body.vel.y) * 0.000095 - abs(body.vel.x) * 0.000075, -0.15, 0.18) * jellyStrength
+                let landingSquish = clamp(-abs(linAcc.y) * 0.000004, -0.06, 0.0) * jellyStrength
+                let targetSquash = velStretch + landingSquish
+
+                let qk = 330.0
+                let qc = 2.0 * sqrt(qk) * 0.36
+                let qAcc = (targetSquash - body.squash) * qk - body.squashVel * qc
+                body.squashVel += qAcc * dt
+                body.squash = clamp(body.squash + body.squashVel * dt, -0.22, 0.24)
+
+                // 7. Scale spring (with exact Enter spring stiffness & overshoot damping!)
+                let sk = isOpening ? enterK : 280.0
+                let sc = 2.0 * sqrt(max(10.0, sk)) * (isOpening ? enterDamp : 0.62)
+                let sAcc = (desiredScale - body.scale) * sk - body.scaleVel * sc
+                body.scaleVel += sAcc * dt
+                body.scale = max(0.05, body.scale + body.scaleVel * dt)
+
+                body.hoverGlow += (targetHoverGlow - body.hoverGlow) * min(1.0, dt * 13.0)
+            }
+
+            bodies[app.id] = body
+        }
+    }
+
+    // MARK: - Build Render List
+
+    public func buildRenderStates(viewportSize: CGSize, settings: VitaSettingsSnapshot) -> [BubbleRenderState] {
+        let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
+        let screenCenter = CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5)
+
+        var states: [BubbleRenderState] = []
+        states.reserveCapacity(apps.count)
+
+        let launch = launchState
+        var otherFade: Float = 1.0
+        var otherSlideLeftX: CGFloat = 0.0
+        var otherTiltKickY: Float = 0.0
+        if let launch {
+            switch launch.phase {
+            case .spinning(let elapsed, _):
+                // Non-launched bubbles & labels sweep swiftly off to the left while fading out
+                let speed = max(0.20, settings.openSpeed)
+                let t = clamp(elapsed / (0.26 / speed), 0.0, 1.0)
+                let easeIn = pow(t, 2.0)
+                otherFade = Float(1.0 - smoothstep(0.15, 1.0, t))
+                otherSlideLeftX = -viewportSize.width * 0.62 * CGFloat(easeIn)
+                otherTiltKickY = Float(-0.48 * easeIn)
+            default:
+                otherFade = 0.0
+            }
+        }
+
+        let dismissAlpha: Float = isDismissing ? backgroundAlpha : 1.0
+
+        for (idx, app) in apps.enumerated() {
+            let geom = metrics.geometry(forGlobalIndex: idx)
+            let isLaunchingThis = (launch?.appID == app.id)
+
+            if isLaunchingThis, let launch {
+                if let state = buildLaunchingBubbleState(
+                    app: app,
+                    globalIndex: idx,
+                    page: geom.page,
+                    launch: launch,
+                    screenCenter: screenCenter,
+                    metrics: metrics,
+                    settings: settings
+                ) {
+                    states.append(state)
+                }
+                continue
+            }
+
+            let pageDelta = Double(geom.page) - scrollOffset
+            guard abs(pageDelta) <= 1.40 else { continue }
+            guard otherFade > 0.002 else { continue }
+
+            let body = bodies[app.id]
+            let enterA = Float(body?.enterAlpha ?? 1.0)
+            guard enterA > 0.005 else { continue }
+
+            let rawPos: CGPoint
+            if let body, body.initialized {
+                rawPos = CGPoint(x: body.pos.x, y: body.pos.y)
+            } else {
+                rawPos = CGPoint(x: geom.position.x, y: geom.position.y + CGFloat(pageDelta) * metrics.pageHeight * 1.02)
+            }
+
+            let pos = CGPoint(x: rawPos.x + otherSlideLeftX, y: rawPos.y)
+
+            // Cull only once fully offscreen so consecutive pages glide cleanly edge-to-edge
+            let cullMargin = metrics.bubbleRadius * 3.0
+            guard pos.y >= -cullMargin && pos.y <= viewportSize.height + cullMargin,
+                  pos.x >= -cullMargin && pos.x <= viewportSize.width + cullMargin else {
+                continue
+            }
+
+            let isDrag = (app.id == draggingAppID)
+            let rawScale = Float(max(0.01, body?.scale ?? 1.0))
+            let q = body?.squash ?? 0.0
+            let sy = Float(sqrt(max(0.74, 1.0 + q)))
+            let sx = Float(1.0 / Double(sy))
+
+            let alpha = otherFade * dismissAlpha * enterA
+            // Labels hide quickly during rapid left-sweep launch exit
+            let labelLaunchFade: Float = launch != nil ? max(0.0, otherFade * 2.0 - 1.0) : 1.0
+            let labelAlpha = (settings.showLabels ? 1.0 : 0.0) * alpha * labelLaunchFade * (isDrag ? 0.94 : 1.0)
+
+            states.append(
+                BubbleRenderState(
+                    appID: app.id,
+                    globalIndex: idx,
+                    page: geom.page,
+                    screenCenter: pos,
+                    radius: metrics.bubbleRadius,
+                    scale: rawScale,
+                    squashX: sx,
+                    squashY: sy,
+                    hoverGlow: Float(body?.hoverGlow ?? 0.0),
+                    alpha: alpha,
+                    labelAlpha: labelAlpha,
+                    rotX: Float(body?.rotX ?? 0.0),
+                    rotY: Float(body?.rotY ?? 0.0) + otherTiltKickY,
+                    rotZ: Float(body?.rotZ ?? 0.0),
+                    shadowBoost: isDrag ? Float(settings.dragShadowBoost) : Float(1.0 + (body?.hoverGlow ?? 0.0) * 0.28),
+                    zoomBlurAmount: 0.0,
+                    isDragging: isDrag,
+                    isLaunching: false
+                )
+            )
+        }
+
+        states.sort { lhs, rhs in
+            let lp = (lhs.isLaunching ? 2 : (lhs.isDragging ? 1 : 0))
+            let rp = (rhs.isLaunching ? 2 : (rhs.isDragging ? 1 : 0))
+            if lp != rp { return lp < rp }
+            return lhs.globalIndex < rhs.globalIndex
+        }
+
+        return states
+    }
+
+    private func buildLaunchingBubbleState(
+        app: AppEntry,
+        globalIndex: Int,
+        page: Int,
+        launch: LaunchAnimationState,
+        screenCenter: CGPoint,
+        metrics: VitaGridMetrics,
+        settings: VitaSettingsSnapshot
+    ) -> BubbleRenderState? {
+        let popScale = settings.popHeightAndScale
+        let spins = Double(max(0, settings.openSpins))
+        let windUp = settings.windUpBeforeFlyOut
+        // Deep slingshot pullback (~0.46x at default 1.05 wind-up) before fly-out burst
+        let windUpMinScale = max(0.36, popScale * max(0.26, 1.0 - 0.68 * windUp))
+
+        switch launch.phase {
+        case .idle:
+            return nil
+
+        case .spinning(let elapsed, let duration):
+            let p = clamp(elapsed / max(0.001, duration), 0.0, 1.0)
+            let posEase = 1.0 - pow(1.0 - p, 2.8)
+            let arcLift = -Double(metrics.viewportSize.height) * 0.11 * max(0.25, popScale - 1.0) * sin(Double.pi * p)
+            let cx = Double(launch.startCenter.x) + (Double(screenCenter.x) - Double(launch.startCenter.x)) * posEase
+            let cy = Double(launch.startCenter.y) + (Double(screenCenter.y) - Double(launch.startCenter.y)) * posEase + arcLift
+
+            let popImpulse = sin(Double.pi * min(1.0, p * 2.4)) * 0.07 * settings.jellySquashStrength
+            let sy = Float(sqrt(1.0 + popImpulse))
+            let sx = 1.0 / sy
+
+            // Rises to popScale near apex, then smoothly settles to ~1.25x at center before slingshot pullback
+            let apexBoost = sin(Double.pi * p) * (popScale - 1.0) * 0.55
+            let scaleEase = 1.0 - pow(1.0 - p, 2.3)
+            let scale = 1.0 + (popScale - 1.0) * scaleEase * 0.72 + apexBoost
+
+            let spinEase = 1.0 - pow(1.0 - p, 2.15)
+            let rotY = spins * Double.pi * 2.0 * spinEase
+            let rotX = -0.20 * sin(Double.pi * p)
+
+            return BubbleRenderState(
+                appID: app.id,
+                globalIndex: globalIndex,
+                page: page,
+                screenCenter: CGPoint(x: cx, y: cy),
+                radius: metrics.bubbleRadius,
+                scale: Float(scale),
+                squashX: sx,
+                squashY: sy,
+                hoverGlow: Float(0.45 * (1.0 - p)),
+                alpha: 1.0,
+                labelAlpha: 0.0,
+                rotX: Float(rotX),
+                rotY: Float(rotY),
+                rotZ: 0.0,
+                shadowBoost: Float(1.0 + 0.85 * scaleEase),
+                zoomBlurAmount: 0.0,
+                isDragging: false,
+                isLaunching: true
+            )
+
+        case .windUp(let elapsed, let duration):
+            let p = clamp(elapsed / max(0.001, duration), 0.0, 1.0)
+            let ease = smoothstep(0.0, 1.0, p)
+            let startWindScale = 1.0 + (popScale - 1.0) * 0.72
+            let scale = startWindScale + (windUpMinScale - startWindScale) * ease
+            let sq = -0.06 * sin(Double.pi * p) * settings.jellySquashStrength
+            let sy = Float(sqrt(max(0.8, 1.0 + sq)))
+            let sx = 1.0 / sy
+
+            return BubbleRenderState(
+                appID: app.id,
+                globalIndex: globalIndex,
+                page: page,
+                screenCenter: screenCenter,
+                radius: metrics.bubbleRadius,
+                scale: Float(scale),
+                squashX: sx,
+                squashY: sy,
+                hoverGlow: Float(0.35 * ease),
+                alpha: 1.0,
+                labelAlpha: 0.0,
+                rotX: 0.0,
+                rotY: 0.0,
+                rotZ: 0.0,
+                shadowBoost: Float(1.4 - 0.7 * ease),
+                zoomBlurAmount: 0.0,
+                isDragging: false,
+                isLaunching: true
+            )
+
+        case .flyOut(let elapsed, let duration):
+            let p = clamp(elapsed / max(0.001, duration), 0.0, 1.0)
+            let baseScale = windUp > 0.01 ? windUpMinScale : popScale
+            let zoomCurve = pow(p, 2.55)
+            let scale = baseScale + (settings.flyOutZoom - baseScale) * zoomCurve
+
+            let fadeStart = clamp(settings.flyOutFadeStart, 0.05, 0.95)
+            let alpha: Double
+            if p <= fadeStart {
+                alpha = 1.0
+            } else {
+                let ft = (p - fadeStart) / max(0.001, 1.0 - fadeStart)
+                alpha = 1.0 - smoothstep(0.0, 1.0, ft)
+            }
+
+            let blurIntensity = sin(Double.pi * min(1.0, p * 1.12)) * pow(p, 0.58) * settings.motionBlurIntensity
+
+            return BubbleRenderState(
+                appID: app.id,
+                globalIndex: globalIndex,
+                page: page,
+                screenCenter: screenCenter,
+                radius: metrics.bubbleRadius,
+                scale: Float(scale),
+                squashX: 1.0,
+                squashY: 1.0,
+                hoverGlow: Float(0.30 * (1.0 - p)),
+                alpha: Float(alpha),
+                labelAlpha: 0.0,
+                rotX: 0.0,
+                rotY: 0.0,
+                rotZ: 0.0,
+                shadowBoost: Float(max(0.0, 1.0 - p * 2.8)),
+                zoomBlurAmount: Float(blurIntensity),
+                isDragging: false,
+                isLaunching: true
+            )
+
+        case .fadingOutBackground, .finished:
+            return nil
+        }
+    }
+}
+
+@inline(__always)
+private func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
+    min(max(v, lo), hi)
+}
+
+@inline(__always)
+private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+    let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
