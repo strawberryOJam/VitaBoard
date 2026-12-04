@@ -72,6 +72,13 @@ public final class VitaPhysicsEngine {
         public var rotZVel: Double
 
         public var enterAlpha: Double    // Staggered fade-in during 3D zoom-in from behind camera
+        public var dismissStartPos: SIMD2<Double>
+        public var dismissStartScale: Double
+        public var dismissStartRotX: Double
+        public var dismissStartRotY: Double
+        public var dismissAlpha: Double
+        public var dismissShadowAlpha: Double
+        public var dismissLabelAlpha: Double
         public var phaseOffset: Double
         public var inertiaWeight: Double
         public var initialized: Bool
@@ -104,7 +111,11 @@ public final class VitaPhysicsEngine {
     public private(set) var isOpening: Bool = false
     public private(set) var isDismissing: Bool = false
     private var openElapsed: Double = 0.0
+    private var openStartBgAlpha: Double = 0.0
     private var dismissElapsed: Double = 0.0
+    private var dismissStartBgAlpha: Double = 1.0
+    private var pendingDismissFinishFrames: Int = 0
+    public private(set) var dismissedViaLaunch: Bool = false
 
     // Hover, Pointer Velocity & Drag state
     public private(set) var pointerLocation: CGPoint? = nil
@@ -159,6 +170,13 @@ public final class VitaPhysicsEngine {
                     rotZ: 0.0,
                     rotZVel: 0.0,
                     enterAlpha: 1.0,
+                    dismissStartPos: .zero,
+                    dismissStartScale: 1.0,
+                    dismissStartRotX: 0.0,
+                    dismissStartRotY: 0.0,
+                    dismissAlpha: 1.0,
+                    dismissShadowAlpha: 1.0,
+                    dismissLabelAlpha: 1.0,
                     phaseOffset: golden * Double.pi * 2.0,
                     inertiaWeight: 0.72 + hash * 0.56,
                     initialized: false
@@ -168,27 +186,35 @@ public final class VitaPhysicsEngine {
         bodies = nextBodies
     }
 
-    /// PS Vita LiveArea 3D Zoom-In Entrance:
+    /// PS Vita LiveArea 3D Zoom-In Entrance (interruptible if called mid-dismiss!):
     /// Bubbles start huge in foreground camera space (`~2.55x`, expanded radially outward) and rush
     /// inward into the 4-5-4-5-4 grid with spring overshoot + lively 3D landing rock!
     public func beginPresentation(viewportSize: CGSize, settings: VitaSettingsSnapshot) {
+        let wasInterruptingDismiss = isDismissing
         let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
         let pages = metrics.pageCount(for: apps.count)
         currentPage = min(max(0, currentPage), max(0, pages - 1))
-        scrollOffset = Double(currentPage)
-        scrollVelocity = 0.0
+        if !wasInterruptingDismiss {
+            scrollOffset = Double(currentPage)
+            scrollVelocity = 0.0
+        }
         isActivelyScrolling = false
         launchState = nil
         draggingAppID = nil
         pressedAppID = nil
         hoveredAppID = nil
         isDismissing = false
+        dismissedViaLaunch = false
+        pendingDismissFinishFrames = 0
         dismissElapsed = 0.0
         isOpening = true
         openElapsed = 0.0
-        backgroundAlpha = 0.0
-        uiChromeAlpha = 0.0
-        ripples.removeAll()
+        openStartBgAlpha = wasInterruptingDismiss ? Double(backgroundAlpha) : 0.0
+        if !wasInterruptingDismiss {
+            backgroundAlpha = 0.0
+            uiChromeAlpha = 0.0
+            ripples.removeAll()
+        }
 
         let center = SIMD2<Double>(Double(metrics.centerX), Double(metrics.centerY))
         for (idx, app) in apps.enumerated() {
@@ -199,28 +225,37 @@ public final class VitaPhysicsEngine {
                 Double(geom.position.y) + pageDelta * Double(metrics.pageHeight)
             )
             let fromCenter = target - center
-            // Start expanded radially outward in foreground camera space
-            let startPos = center + fromCenter * 2.35
             let radialDir = simd_length(fromCenter) > 1.0 ? simd_normalize(fromCenter) : SIMD2<Double>(0, 1)
 
             if var body = bodies[app.id] {
-                body.pos = startPos
-                body.vel = .zero
-                body.prevVel = .zero
-                body.scale = 2.55
-                body.scaleVel = -2.2
-                body.squash = 0.0
-                body.squashVel = 0.0
-                body.hoverGlow = 0.0
-                // Subtle 3D perspective sweep as bubbles zoom in from foreground
-                body.rotX = -radialDir.y * 0.16
-                body.rotXVel = radialDir.y * 0.9
-                body.rotY = radialDir.x * 0.16
-                body.rotYVel = -radialDir.x * 0.9
-                body.rotZ = 0.0
-                body.rotZVel = 0.0
-                body.enterAlpha = 0.0
-                body.initialized = true
+                if wasInterruptingDismiss && body.initialized {
+                    // Seamlessly reverse back into grid from live positions & alphas!
+                    body.enterAlpha = max(0.15, body.dismissAlpha)
+                    body.dismissAlpha = 1.0
+                    body.dismissShadowAlpha = 1.0
+                    body.dismissLabelAlpha = 1.0
+                } else {
+                    let startPos = center + fromCenter * 2.35
+                    body.pos = startPos
+                    body.vel = .zero
+                    body.prevVel = .zero
+                    body.scale = 2.55
+                    body.scaleVel = -2.2
+                    body.squash = 0.0
+                    body.squashVel = 0.0
+                    body.hoverGlow = 0.0
+                    body.rotX = -radialDir.y * 0.16
+                    body.rotXVel = radialDir.y * 0.9
+                    body.rotY = radialDir.x * 0.16
+                    body.rotYVel = -radialDir.x * 0.9
+                    body.rotZ = 0.0
+                    body.rotZVel = 0.0
+                    body.enterAlpha = 0.0
+                    body.dismissAlpha = 1.0
+                    body.dismissShadowAlpha = 1.0
+                    body.dismissLabelAlpha = 1.0
+                    body.initialized = true
+                }
                 bodies[app.id] = body
             }
         }
@@ -267,19 +302,42 @@ public final class VitaPhysicsEngine {
                 body.rotZ = 0.0
                 body.rotZVel = 0.0
                 body.enterAlpha = 1.0
+                body.dismissAlpha = 1.0
+                body.dismissShadowAlpha = 1.0
+                body.dismissLabelAlpha = 1.0
                 body.initialized = true
                 bodies[app.id] = body
             }
         }
     }
 
+    /// Silky mirror-choreography exit: snapshots live bubble transforms so dismissing from steady-state,
+    /// mid-scroll, or mid-open glides radially outward toward the foreground camera with zero jump!
     public func beginDismiss() {
         guard !isDismissing && launchState == nil else { return }
         isOpening = false
         isDismissing = true
+        dismissedViaLaunch = false
+        pendingDismissFinishFrames = 0
         dismissElapsed = 0.0
+        dismissStartBgAlpha = Double(max(0.05, backgroundAlpha))
         draggingAppID = nil
         pressedAppID = nil
+        hoveredAppID = nil
+
+        for app in apps {
+            if var body = bodies[app.id] {
+                body.dismissStartPos = body.pos
+                body.dismissStartScale = max(0.35, body.scale)
+                body.dismissStartRotX = body.rotX
+                body.dismissStartRotY = body.rotY
+                body.dismissAlpha = max(0.01, body.enterAlpha)
+                body.dismissShadowAlpha = 1.0
+                body.dismissLabelAlpha = 1.0
+                bodies[app.id] = body
+            }
+        }
+
         onSoundEvent?(.dismissBoard)
     }
 
@@ -697,8 +755,21 @@ public final class VitaPhysicsEngine {
         let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
         let maxPage = Double(max(0, metrics.pageCount(for: apps.count) - 1))
 
+        // 0. If waiting for the single final pure-transparent GPU frame to present before hiding window
+        if pendingDismissFinishFrames > 0 {
+            pendingDismissFinishFrames -= 1
+            backgroundAlpha = 0.0
+            uiChromeAlpha = 0.0
+            if pendingDismissFinishFrames == 0 {
+                isDismissing = false
+                launchState = nil
+                onDismissComplete?()
+            }
+            return
+        }
+
         // 1. Page scroll spring
-        if !isActivelyScrolling && launchState == nil {
+        if !isActivelyScrolling && launchState == nil && !isDismissing {
             let targetPage = min(max(0.0, Double(currentPage)), maxPage)
             let k = settings.pageSnapStiffness
             let c = 2.0 * sqrt(k) * 0.80
@@ -713,12 +784,14 @@ public final class VitaPhysicsEngine {
             }
         }
 
-        // 2. Entrance / dismissal envelope
+        // 2. Entrance / dismissal envelope (C² smootherstep for zero visual fade corners!)
+        let dismissDuration = max(0.32, settings.backgroundFadeDuration * 0.86)
         if isOpening {
             openElapsed += dt * settings.enterSpeed
-            let fadeInDur = max(0.14, settings.backgroundFadeDuration * 0.60)
+            let fadeInDur = max(0.16, settings.backgroundFadeDuration * 0.62)
             let t = min(1.0, openElapsed / fadeInDur)
-            backgroundAlpha = Float(smoothstep(0.0, 1.0, t))
+            let blended = openStartBgAlpha + (1.0 - openStartBgAlpha) * smootherstep(0.0, 1.0, t)
+            backgroundAlpha = Float(blended)
             uiChromeAlpha = backgroundAlpha
             if openElapsed >= 1.15 {
                 isOpening = false
@@ -727,15 +800,17 @@ public final class VitaPhysicsEngine {
             }
         } else if isDismissing {
             dismissElapsed += dt
-            let dur = max(0.12, settings.backgroundFadeDuration * 0.65)
-            let t = min(1.0, dismissElapsed / dur)
-            backgroundAlpha = Float(1.0 - smoothstep(0.0, 1.0, t))
-            uiChromeAlpha = backgroundAlpha
+            let t = clamp(dismissElapsed / dismissDuration, 0.0, 1.0)
+            // Background starts fading gently after brief 4% beat and reaches exact 0.0 smoothly at 1.0
+            let bgProgress = clamp((t - 0.04) / 0.96, 0.0, 1.0)
+            backgroundAlpha = Float(dismissStartBgAlpha * (1.0 - smootherstep(0.0, 1.0, bgProgress)))
+            // Left-edge page dots fade gracefully ahead of background
+            uiChromeAlpha = Float(dismissStartBgAlpha * (1.0 - smootherstep(0.0, 0.55, t)))
             if t >= 1.0 {
-                isDismissing = false
                 backgroundAlpha = 0.0
                 uiChromeAlpha = 0.0
-                onDismissComplete?()
+                // Present 1 clean transparent frame to flush CAMetalLayer before ordering window out!
+                pendingDismissFinishFrames = 1
                 return
             }
         }
@@ -743,7 +818,7 @@ public final class VitaPhysicsEngine {
         // 3. Advance 4-phase app launch state machine
         if var launch = launchState {
             let speed = max(0.20, settings.openSpeed)
-            let bgFadeDur = max(0.08, settings.backgroundFadeDuration)
+            let bgFadeDur = max(0.14, settings.backgroundFadeDuration)
 
             switch launch.phase {
             case .idle:
@@ -777,7 +852,7 @@ public final class VitaPhysicsEngine {
             case .flyOut(let elapsed, let duration):
                 let next = elapsed + dt
                 let progress = min(1.0, next / max(0.001, duration))
-                if progress >= settings.flyOutFadeStart * 0.65 {
+                if progress >= settings.flyOutFadeStart * 0.52 {
                     launch.bgFadeStarted = true
                 }
                 if next >= duration {
@@ -795,7 +870,7 @@ public final class VitaPhysicsEngine {
             if launch.bgFadeStarted {
                 launch.bgFadeElapsed += dt
                 let bgT = min(1.0, launch.bgFadeElapsed / bgFadeDur)
-                backgroundAlpha = Float(1.0 - smoothstep(0.0, 1.0, bgT))
+                backgroundAlpha = Float(1.0 - smootherstep(0.0, 1.0, bgT))
             }
             uiChromeAlpha = max(0.0, uiChromeAlpha - Float(dt * 6.5 * speed))
 
@@ -808,9 +883,13 @@ public final class VitaPhysicsEngine {
             }
 
             if isBubbleDone && backgroundAlpha <= 0.001 {
+                backgroundAlpha = 0.0
+                uiChromeAlpha = 0.0
+                dismissedViaLaunch = true
                 launch.phase = .finished
-                launchState = nil
-                onDismissComplete?()
+                launchState = launch
+                // Present 1 clean transparent frame before hiding window!
+                pendingDismissFinishFrames = 1
                 return
             } else {
                 launchState = launch
@@ -884,6 +963,47 @@ public final class VitaPhysicsEngine {
                 body.initialized = true
             }
 
+            if isDismissing {
+                // Silky mirror of PS Vita 3D Zoom-In Entrance:
+                // Outer ring leads slightly, bubbles glide radially outward toward the foreground camera
+                // with gentle outward 3D tilt, while labels & shadows dissolve cleanly ahead of the orbs!
+                let fromCenter = body.dismissStartPos - centerPt
+                let maxDist = max(1.0, hypot(Double(viewportSize.width) * 0.48, Double(viewportSize.height) * 0.48))
+                let radialNorm = clamp(simd_length(fromCenter) / maxDist, 0.0, 1.0)
+                let radialDir = simd_length(fromCenter) > 1.0 ? simd_normalize(fromCenter) : SIMD2<Double>(0, -1)
+
+                // Outer ring starts moving 0.00s, center follows within 0.055s
+                let stagger = (1.0 - radialNorm) * 0.055
+                let localDur = max(0.16, dismissDuration - stagger)
+                let p = clamp((dismissElapsed - stagger) / localDur, 0.0, 1.0)
+
+                // Smooth accelerating zoom-out curve (zero sudden pop at start, silky glide out)
+                let zoomEase = pow(p, 1.95)
+                body.pos = centerPt + fromCenter * (1.0 + 1.18 * zoomEase)
+                body.scale = body.dismissStartScale * (1.0 + 1.08 * zoomEase)
+                body.vel = .zero
+                body.scaleVel = 0.0
+
+                // Subtle outward 3D perspective sweep matching entrance geometry
+                let tiltEase = smootherstep(0.0, 0.85, p)
+                body.rotX = body.dismissStartRotX + (-radialDir.y * 0.22 - body.dismissStartRotX) * tiltEase
+                body.rotY = body.dismissStartRotY + (radialDir.x * 0.22 - body.dismissStartRotY) * tiltEase
+                body.rotZ *= max(0.0, 1.0 - dt * 10.0)
+                body.rotXVel = 0
+                body.rotYVel = 0
+                body.rotZVel = 0
+                body.squash *= max(0.0, 1.0 - dt * 12.0)
+                body.squashVel = 0
+                body.hoverGlow *= max(0.0, 1.0 - dt * 14.0)
+
+                // Staggered C² opacity envelopes: labels -> shadows -> bubbles
+                body.dismissLabelAlpha = 1.0 - smootherstep(0.0, 0.34, p)
+                body.dismissShadowAlpha = 1.0 - smootherstep(0.0, 0.44, p)
+                body.dismissAlpha = (1.0 - smootherstep(0.06, 0.88, p)) * body.enterAlpha
+                bodies[app.id] = body
+                continue
+            }
+
             if app.id == draggingAppID {
                 let dragTarget = SIMD2<Double>(
                     Double(dragCurrentPointer.x + dragGrabOffset.x),
@@ -939,7 +1059,7 @@ public final class VitaPhysicsEngine {
                 var targetRotY = idleRockY + gyroSmooth.x * 0.14 * gyroStrength
                 var targetHoverGlow = 0.0
 
-                if let ptr = pointerLocation, abs(pageDelta) < 0.65, launchState == nil, !isOpening {
+                if let ptr = pointerLocation, abs(pageDelta) < 0.65, launchState == nil, !isOpening, !isDismissing {
                     let dx = Double(ptr.x) - baseTarget.x
                     let dy = Double(ptr.y) - baseTarget.y
                     let dist = hypot(dx, dy)
@@ -1111,7 +1231,9 @@ public final class VitaPhysicsEngine {
             }
         }
 
-        let dismissAlpha: Float = isDismissing ? backgroundAlpha : 1.0
+        if pendingDismissFinishFrames > 0 {
+            return []
+        }
 
         for (idx, app) in apps.enumerated() {
             let geom = metrics.geometry(forGlobalIndex: idx)
@@ -1162,10 +1284,16 @@ public final class VitaPhysicsEngine {
             let sy = Float(sqrt(max(0.74, 1.0 + q)))
             let sx = Float(1.0 / Double(sy))
 
-            let alpha = otherFade * dismissAlpha * enterA
-            // Labels hide quickly during rapid left-sweep launch exit
+            let alpha: Float = isDismissing
+                ? Float(body?.dismissAlpha ?? 0.0)
+                : (otherFade * enterA)
+            guard alpha > 0.002 else { continue }
+
+            // Labels hide quickly during rapid left-sweep launch exit or radial zoom-out dismiss
             let labelLaunchFade: Float = launch != nil ? max(0.0, otherFade * 2.0 - 1.0) : 1.0
-            let labelAlpha = (settings.showLabels ? 1.0 : 0.0) * alpha * labelLaunchFade * (isDrag ? 0.94 : 1.0)
+            let labelDismissFade: Float = isDismissing ? Float(body?.dismissLabelAlpha ?? 0.0) : 1.0
+            let labelAlpha = (settings.showLabels ? 1.0 : 0.0) * (isDismissing ? labelDismissFade : (alpha * labelLaunchFade)) * (isDrag ? 0.94 : 1.0)
+            let shadowMult: Float = isDismissing ? Float(body?.dismissShadowAlpha ?? 0.0) : (isDrag ? Float(settings.dragShadowBoost) : Float(1.0 + (body?.hoverGlow ?? 0.0) * 0.28))
 
             states.append(
                 BubbleRenderState(
@@ -1183,7 +1311,7 @@ public final class VitaPhysicsEngine {
                     rotX: Float(body?.rotX ?? 0.0),
                     rotY: Float(body?.rotY ?? 0.0) + otherTiltKickY,
                     rotZ: Float(body?.rotZ ?? 0.0),
-                    shadowBoost: isDrag ? Float(settings.dragShadowBoost) : Float(1.0 + (body?.hoverGlow ?? 0.0) * 0.28),
+                    shadowBoost: shadowMult,
                     zoomBlurAmount: 0.0,
                     isDragging: isDrag,
                     isLaunching: false
@@ -1303,7 +1431,7 @@ public final class VitaPhysicsEngine {
                 alpha = 1.0
             } else {
                 let ft = (p - fadeStart) / max(0.001, 1.0 - fadeStart)
-                alpha = 1.0 - smoothstep(0.0, 1.0, ft)
+                alpha = 1.0 - smootherstep(0.0, 1.0, ft)
             }
 
             let blurIntensity = sin(Double.pi * min(1.0, p * 1.12)) * pow(p, 0.58) * settings.motionBlurIntensity
@@ -1344,4 +1472,11 @@ private func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
 private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
     let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
+}
+
+/// 5th-order C² continuous smootherstep (zero velocity AND zero acceleration jerk at endpoints).
+@inline(__always)
+private func smootherstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+    let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }

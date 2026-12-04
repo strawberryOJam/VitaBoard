@@ -12,6 +12,8 @@ public final class LaunchpadView: MTKView {
 
     private var trackingAreaRef: NSTrackingArea?
     private var mouseDownPoint: CGPoint?
+    private var lastBackgroundDragY: CGFloat?
+    private var isBackgroundScrolling: Bool = false
     private var mouseDownHitInteractive: Bool = false
 
     public init(frame: CGRect, device: MTLDevice?, physics: VitaPhysicsEngine, settings: VitaSettings) {
@@ -59,8 +61,11 @@ public final class LaunchpadView: MTKView {
     }
 
     public override func mouseDown(with event: NSEvent) {
+        guard !physics.isDismissing && physics.launchState == nil else { return }
         let pt = topLeftPoint(from: event)
         mouseDownPoint = pt
+        lastBackgroundDragY = pt.y
+        isBackgroundScrolling = false
         mouseDownHitInteractive = physics.handleMouseDown(at: pt, viewportSize: bounds.size, settings: settings.data)
     }
 
@@ -69,21 +74,47 @@ public final class LaunchpadView: MTKView {
         let pt = topLeftPoint(from: event)
         if mouseDownHitInteractive {
             physics.handleMouseDragged(to: pt, startPoint: start, viewportSize: bounds.size, settings: settings.data)
+        } else {
+            // Touch-like PS Vita background drag-to-scroll!
+            if !isBackgroundScrolling && abs(pt.y - start.y) > 7.0 {
+                isBackgroundScrolling = true
+            }
+            if isBackgroundScrolling, let prevY = lastBackgroundDragY {
+                let dy = Double(pt.y - prevY)
+                physics.handleScroll(
+                    deltaY: dy,
+                    isTrackpadGesture: true,
+                    gestureEnded: false,
+                    viewportSize: bounds.size,
+                    settings: settings.data
+                )
+            }
+            lastBackgroundDragY = pt.y
         }
     }
 
     public override func mouseUp(with event: NSEvent) {
         let pt = topLeftPoint(from: event)
+        let wasBgScrolling = isBackgroundScrolling
         defer {
             mouseDownPoint = nil
+            lastBackgroundDragY = nil
+            isBackgroundScrolling = false
             mouseDownHitInteractive = false
         }
 
         if mouseDownHitInteractive {
             physics.handleMouseUp(at: pt, viewportSize: bounds.size, settings: settings.data)
+        } else if wasBgScrolling {
+            physics.handleScroll(
+                deltaY: 0,
+                isTrackpadGesture: true,
+                gestureEnded: true,
+                viewportSize: bounds.size,
+                settings: settings.data
+            )
         } else if let start = mouseDownPoint, hypot(pt.x - start.x, pt.y - start.y) < 6.0 {
-            // Spawn a delicate water-drop ripple right where the user clicked before fading out
-            physics.spawnRipple(at: pt, startRadius: 8, endRadius: 110, duration: 0.45, intensity: 0.65)
+            physics.spawnRipple(at: pt, startRadius: 8, endRadius: 120, duration: 0.42, intensity: 0.62)
             onRequestDismiss?()
         }
     }

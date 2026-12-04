@@ -278,4 +278,69 @@ struct VitaBoardTests {
         #expect(settings.data.language == .en)
         #expect(settings.data.openSpins == 2)
     }
+
+    @Test("Smooth radial zoom-out dismiss is monotonic, flushes cleanly, and is interruptible mid-flight")
+    @MainActor
+    func smoothDismissAndInterruptibleReversal() {
+        let engine = VitaPhysicsEngine()
+        let apps = (0..<22).map { i in
+            AppEntry(id: "com.vita.dismiss\(i)", name: "App \(i)", bundlePath: "/Applications/App\(i).app")
+        }
+        engine.setApps(apps)
+
+        let viewport = CGSize(width: 1920, height: 1080)
+        let settings = VitaSettingsSnapshot()
+        engine.snapToSteadyState(page: 0, viewportSize: viewport, settings: settings)
+
+        let metrics = VitaGridMetrics(viewportSize: viewport, settings: settings)
+        let cornerStart = metrics.geometry(forGlobalIndex: 0).position
+        let screenCenter = CGPoint(x: viewport.width * 0.5, y: viewport.height * 0.5)
+        let initialDist = hypot(cornerStart.x - screenCenter.x, cornerStart.y - screenCenter.y)
+
+        var didComplete = false
+        engine.onDismissComplete = { didComplete = true }
+
+        engine.beginDismiss()
+        var prevBgAlpha: Float = 1.0
+        var sawRadialExpansion = false
+        var sawLabelFadeAheadOfBubble = false
+
+        for _ in 0..<60 {
+            if didComplete { break }
+            engine.step(dt: 1.0 / 60.0, viewportSize: viewport, settings: settings)
+            #expect(engine.backgroundAlpha <= prevBgAlpha + 0.0001)
+            prevBgAlpha = engine.backgroundAlpha
+
+            let states = engine.buildRenderStates(viewportSize: viewport, settings: settings)
+            if let corner = states.first(where: { $0.appID == "com.vita.dismiss0" }) {
+                let d = hypot(corner.screenCenter.x - screenCenter.x, corner.screenCenter.y - screenCenter.y)
+                if d > initialDist * 1.18 && corner.scale > 1.15 {
+                    sawRadialExpansion = true
+                }
+                if corner.alpha > 0.4 && corner.labelAlpha < corner.alpha * 0.5 {
+                    sawLabelFadeAheadOfBubble = true
+                }
+            }
+        }
+
+        #expect(sawRadialExpansion)
+        #expect(sawLabelFadeAheadOfBubble)
+        #expect(didComplete)
+        #expect(engine.backgroundAlpha == 0.0)
+
+        // Verify mid-dismiss interruption reverses smoothly without snapping backgroundAlpha back to 0
+        engine.snapToSteadyState(page: 0, viewportSize: viewport, settings: settings)
+        engine.beginDismiss()
+        for _ in 0..<10 {
+            engine.step(dt: 1.0 / 60.0, viewportSize: viewport, settings: settings)
+        }
+        let midAlpha = engine.backgroundAlpha
+        #expect(midAlpha > 0.15 && midAlpha < 0.98)
+
+        engine.beginPresentation(viewportSize: viewport, settings: settings)
+        engine.step(dt: 1.0 / 60.0, viewportSize: viewport, settings: settings)
+        #expect(engine.isOpening)
+        #expect(!engine.isDismissing)
+        #expect(engine.backgroundAlpha >= midAlpha - 0.01)
+    }
 }

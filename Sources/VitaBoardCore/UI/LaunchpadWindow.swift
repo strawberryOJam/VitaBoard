@@ -16,6 +16,9 @@ public final class LaunchpadWindowController {
     public let settings: VitaSettings
 
     public private(set) var isPresented: Bool = false
+    public var shouldRestorePreviousAppFocus: (() -> Bool)?
+
+    private var previousFrontmostApp: NSRunningApplication?
 
     public init?(physics: VitaPhysicsEngine, settings: VitaSettings) {
         guard let renderer = VitaMetalRenderer(physics: physics, settings: settings) else {
@@ -60,8 +63,9 @@ public final class LaunchpadWindowController {
         }
     }
 
+    /// Fully interruptible toggle: pressing shortcut mid-dismiss smoothly reverses back open!
     public func toggle() {
-        if isPresented {
+        if isPresented && !physics.isDismissing {
             dismiss()
         } else {
             present()
@@ -69,10 +73,18 @@ public final class LaunchpadWindowController {
     }
 
     public func present() {
-        let targetScreen = screenContainingMouse() ?? NSScreen.main ?? NSScreen.screens.first
-        if let screen = targetScreen {
-            window.setFrame(screen.frame, display: true)
-            launchpadView.frame = CGRect(origin: .zero, size: screen.frame.size)
+        let wasHidden = !isPresented
+        if wasHidden {
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.bundleIdentifier != Bundle.main.bundleIdentifier {
+                previousFrontmostApp = front
+            }
+            let targetScreen = screenContainingMouse() ?? NSScreen.main ?? NSScreen.screens.first
+            if let screen = targetScreen {
+                window.setFrame(screen.frame, display: false)
+                launchpadView.frame = CGRect(origin: .zero, size: screen.frame.size)
+            }
+            renderer.resetClock()
         }
 
         isPresented = true
@@ -93,6 +105,12 @@ public final class LaunchpadWindowController {
         isPresented = false
         launchpadView.isPaused = true
         window.orderOut(nil)
+
+        // When dismissing without launching a new app, smoothly hand focus back to the user's previous app
+        if !physics.dismissedViaLaunch && (shouldRestorePreviousAppFocus?() ?? true) {
+            previousFrontmostApp?.activate()
+        }
+        previousFrontmostApp = nil
     }
 
     private func screenContainingMouse() -> NSScreen? {

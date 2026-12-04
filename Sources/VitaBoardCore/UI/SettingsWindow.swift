@@ -46,6 +46,10 @@ public final class SettingsWindowController {
         self.panel = panel
     }
 
+    public var isVisible: Bool {
+        panel.isVisible
+    }
+
     public func refreshLocalizedTitle() {
         panel.title = settings.l10n.settingsWindowTitle
     }

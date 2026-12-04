@@ -307,9 +307,13 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
         currentViewportPoints = CGSize(width: max(1, size.width / scale), height: max(1, size.height / scale))
     }
 
+    public func resetClock() {
+        lastFrameTimestamp = 0
+    }
+
     public func draw(in view: MTKView) {
         let now = CACurrentMediaTime()
-        let dt = lastFrameTimestamp == 0 ? (1.0 / 60.0) : (now - lastFrameTimestamp)
+        let dt = lastFrameTimestamp == 0 ? (1.0 / 120.0) : (now - lastFrameTimestamp)
         lastFrameTimestamp = now
 
         let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
@@ -534,7 +538,7 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
             let gyroShadowY = CGFloat(gyro.y) * 5.0 * CGFloat(snap.gyroParallaxStrength)
 
             for state in renderStates {
-                let effectiveOpacity = Float(snap.shadowOpacity) * state.alpha * min(1.35, state.shadowBoost)
+                let effectiveOpacity = Float(snap.shadowOpacity) * state.alpha * min(1.35, max(0.0, state.shadowBoost))
                 guard effectiveOpacity > 0.005 && state.zoomBlurAmount < 0.35 else { continue }
                 let yOffset = CGFloat(snap.shadowOffsetY) * CGFloat(state.scale) * CGFloat(0.65 + 0.35 * state.shadowBoost)
                 let shRadius = state.radius * CGFloat(state.scale) * CGFloat(snap.shadowScale) * CGFloat(0.88 + 0.14 * state.shadowBoost)

@@ -81,6 +81,10 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
         )
         self.settingsController = settingsCtrl
 
+        controller.shouldRestorePreviousAppFocus = { [weak self] in
+            self?.settingsController?.isVisible != true
+        }
+
         controller.launchpadView.onRequestSettings = { [weak self] in
             self?.settingsController?.show()
         }
