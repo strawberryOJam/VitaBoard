@@ -31,96 +31,28 @@ xcrun -sdk macosx metallib "$AIR_FILE" -o "$RESOURCES_DIR/default.metallib"
 rm -f "$AIR_FILE"
 cp "$ROOT_DIR/Sources/VitaBoardCore/Rendering/Shaders.metal" "$RESOURCES_DIR/Shaders.metal"
 
-echo "==> Generating VitaBoard glossy bubble AppIcon.icns..."
+echo "==> Packaging VitaBoard AppIcon.icns..."
 ICONSET="$BUILD_DIR/AppIcon.iconset"
+SRC_ICON="$ROOT_DIR/Resources/AppIcon-1024.png"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
-swift - "$ICONSET" <<'SWIFT'
-import AppKit
-import CoreGraphics
-import Foundation
 
-let iconsetPath = CommandLine.arguments[1]
-let sizes: [(String, Int)] = [
-    ("icon_16x16.png", 16),
-    ("icon_16x16@2x.png", 32),
-    ("icon_32x32.png", 32),
-    ("icon_32x32@2x.png", 64),
-    ("icon_128x128.png", 128),
-    ("icon_128x128@2x.png", 256),
-    ("icon_256x256.png", 256),
-    ("icon_256x256@2x.png", 512),
-    ("icon_512x512.png", 512),
-    ("icon_512x512@2x.png", 1024),
-]
+if [[ ! -f "$SRC_ICON" ]]; then
+  echo "ERROR: Master app icon not found at $SRC_ICON" >&2
+  exit 1
+fi
 
-for (filename, px) in sizes {
-    let rep = NSBitmapImageRep(
-        bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
-        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-    )!
-    NSGraphicsContext.saveGraphicsState()
-    let ctx = NSGraphicsContext(bitmapImageRep: rep)!
-    NSGraphicsContext.current = ctx
-    let cg = ctx.cgContext
-    let s = CGFloat(px)
-    let cs = CGColorSpaceCreateDeviceRGB()
+sips -z 16   16   "$SRC_ICON" --out "$ICONSET/icon_16x16.png"      >/dev/null
+sips -z 32   32   "$SRC_ICON" --out "$ICONSET/icon_16x16@2x.png"   >/dev/null
+sips -z 32   32   "$SRC_ICON" --out "$ICONSET/icon_32x32.png"      >/dev/null
+sips -z 64   64   "$SRC_ICON" --out "$ICONSET/icon_32x32@2x.png"   >/dev/null
+sips -z 128  128  "$SRC_ICON" --out "$ICONSET/icon_128x128.png"    >/dev/null
+sips -z 256  256  "$SRC_ICON" --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+sips -z 256  256  "$SRC_ICON" --out "$ICONSET/icon_256x256.png"    >/dev/null
+sips -z 512  512  "$SRC_ICON" --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+sips -z 512  512  "$SRC_ICON" --out "$ICONSET/icon_512x512.png"    >/dev/null
+cp "$SRC_ICON" "$ICONSET/icon_512x512@2x.png"
 
-    // Outer Vita Blue glass orb
-    let inset = s * 0.08
-    let circleRect = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
-    cg.saveGState()
-    cg.addEllipse(in: circleRect)
-    cg.clip()
-
-    let bgGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            CGColor(colorSpace: cs, components: [0.02, 0.14, 0.44, 1.0])!,
-            CGColor(colorSpace: cs, components: [0.08, 0.45, 0.84, 1.0])!,
-            CGColor(colorSpace: cs, components: [0.44, 0.84, 0.98, 1.0])!,
-            CGColor(colorSpace: cs, components: [0.10, 0.56, 0.88, 1.0])!
-        ] as CFArray,
-        locations: [0.0, 0.48, 0.72, 1.0]
-    )!
-    cg.drawLinearGradient(bgGrad, start: CGPoint(x: s/2, y: s), end: CGPoint(x: s/2, y: 0), options: [])
-
-    // 7 honeycomb mini-bubbles inside
-    let bubblePositions: [(CGFloat, CGFloat)] = [
-        (0.38, 0.66), (0.62, 0.66),
-        (0.28, 0.50), (0.50, 0.50), (0.72, 0.50),
-        (0.38, 0.34), (0.62, 0.34)
-    ]
-    let dotR = s * 0.068
-    for (bx, by) in bubblePositions {
-        let r = CGRect(x: bx * s - dotR, y: by * s - dotR, width: dotR * 2, height: dotR * 2)
-        cg.setFillColor(CGColor(colorSpace: cs, components: [1, 1, 1, 0.92])!)
-        cg.fillEllipse(in: r)
-    }
-
-    // Upper glass dome specular crescent
-    let specRect = CGRect(x: s * 0.18, y: s * 0.54, width: s * 0.64, height: s * 0.34)
-    let specGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            CGColor(colorSpace: cs, components: [1, 1, 1, 0.58])!,
-            CGColor(colorSpace: cs, components: [1, 1, 1, 0.0])!
-        ] as CFArray,
-        locations: [0.0, 1.0]
-    )!
-    cg.saveGState()
-    cg.addEllipse(in: specRect)
-    cg.clip()
-    cg.drawLinearGradient(specGrad, start: CGPoint(x: s/2, y: specRect.maxY), end: CGPoint(x: s/2, y: specRect.minY), options: [])
-    cg.restoreGState()
-    cg.restoreGState()
-
-    NSGraphicsContext.restoreGraphicsState()
-    let data = rep.representation(using: .png, properties: [:])!
-    try data.write(to: URL(fileURLWithPath: iconsetPath).appendingPathComponent(filename))
-}
-SWIFT
 iconutil -c icns "$ICONSET" -o "$RESOURCES_DIR/AppIcon.icns"
 rm -rf "$ICONSET"
 

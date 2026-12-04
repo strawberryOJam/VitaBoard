@@ -1092,36 +1092,44 @@ private struct VisualEffectView: NSViewRepresentable {
 
 private struct VitaMiniOrbIcon: View {
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.04, green: 0.25, blue: 0.68),
-                            Color(red: 0.14, green: 0.62, blue: 0.96),
-                            Color(red: 0.44, green: 0.86, blue: 1.00)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+        if let appIcon = Bundle.main.image(forResource: "AppIcon") {
+            Image(nsImage: appIcon)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .scaleEffect(1.16)
+        } else {
+            ZStack {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.04, green: 0.25, blue: 0.68),
+                                Color(red: 0.14, green: 0.62, blue: 0.96),
+                                Color(red: 0.44, green: 0.86, blue: 1.00)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                     )
-                )
-            Ellipse()
-                .fill(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.68), Color.white.opacity(0.0)],
-                        startPoint: .top,
-                        endPoint: .bottom
+                Ellipse()
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.68), Color.white.opacity(0.0)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     )
-                )
-                .frame(width: 16, height: 9)
-                .offset(y: -5)
-            Image(systemName: "circle.hexagongrid.fill")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.95))
-            Circle()
-                .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.75)
+                    .frame(width: 16, height: 9)
+                    .offset(y: -5)
+                Image(systemName: "circle.hexagongrid.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.95))
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.75)
+            }
+            .shadow(color: Color(red: 0.08, green: 0.46, blue: 0.90).opacity(0.35), radius: 4, y: 2)
         }
-        .shadow(color: Color(red: 0.08, green: 0.46, blue: 0.90).opacity(0.35), radius: 4, y: 2)
     }
 }
 
