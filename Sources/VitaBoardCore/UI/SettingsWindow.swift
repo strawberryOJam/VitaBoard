@@ -90,7 +90,7 @@ public final class SettingsWindowController {
     }
 
     public func close() {
-        window.performClose(nil)
+        window.close()
     }
 
     public func toggle(aboveLaunchpad: Bool = false) {
@@ -104,7 +104,7 @@ public final class SettingsWindowController {
 
 // MARK: - Navigation Models
 
-private enum SettingsSection: String, Identifiable, Hashable {
+internal enum SettingsSection: String, Identifiable, Hashable {
     case appearance
     case experience
     case general
@@ -113,7 +113,7 @@ private enum SettingsSection: String, Identifiable, Hashable {
     var id: String { rawValue }
 }
 
-private enum DeveloperCategory: String, CaseIterable, Identifiable {
+internal enum DeveloperCategory: String, CaseIterable, Identifiable {
     case layout
     case wave
     case motion
@@ -127,8 +127,8 @@ private enum DeveloperCategory: String, CaseIterable, Identifiable {
 
 public struct VitaBoardSettingsView: View {
     @Bindable var settings: VitaSettings
-    @State private var selectedSection: SettingsSection = .appearance
-    @State private var selectedDevCategory: DeveloperCategory = .physics
+    @State private var selectedSection: SettingsSection
+    @State private var selectedDevCategory: DeveloperCategory
 
     let onRescanApps: () -> Void
     let onSortAppsAZ: () -> Void
@@ -145,6 +145,26 @@ public struct VitaBoardSettingsView: View {
         onQuit: @escaping () -> Void
     ) {
         self.settings = settings
+        self._selectedSection = State(initialValue: .appearance)
+        self._selectedDevCategory = State(initialValue: .physics)
+        self.onRescanApps = onRescanApps
+        self.onSortAppsAZ = onSortAppsAZ
+        self.onResetAppOrder = onResetAppOrder
+        self.onQuit = onQuit
+    }
+
+    internal init(
+        settings: VitaSettings,
+        initialSection: SettingsSection,
+        initialDevCategory: DeveloperCategory = .physics,
+        onRescanApps: @escaping () -> Void,
+        onSortAppsAZ: @escaping () -> Void,
+        onResetAppOrder: @escaping () -> Void,
+        onQuit: @escaping () -> Void
+    ) {
+        self.settings = settings
+        self._selectedSection = State(initialValue: initialSection)
+        self._selectedDevCategory = State(initialValue: initialDevCategory)
         self.onRescanApps = onRescanApps
         self.onSortAppsAZ = onSortAppsAZ
         self.onResetAppOrder = onResetAppOrder
