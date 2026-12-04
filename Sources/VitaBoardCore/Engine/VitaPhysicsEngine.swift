@@ -191,6 +191,7 @@ public final class VitaPhysicsEngine {
     /// inward into the 4-5-4-5-4 grid with spring overshoot + lively 3D landing rock!
     public func beginPresentation(viewportSize: CGSize, settings: VitaSettingsSnapshot) {
         let wasInterruptingDismiss = isDismissing
+        let preserveBg = wasInterruptingDismiss || isOpening
         let metrics = VitaGridMetrics(viewportSize: viewportSize, settings: settings)
         let pages = metrics.pageCount(for: apps.count)
         currentPage = min(max(0, currentPage), max(0, pages - 1))
@@ -209,10 +210,10 @@ public final class VitaPhysicsEngine {
         dismissElapsed = 0.0
         isOpening = true
         openElapsed = 0.0
-        openStartBgAlpha = wasInterruptingDismiss ? Double(backgroundAlpha) : 0.0
-        if !wasInterruptingDismiss {
-            backgroundAlpha = 0.0
-            uiChromeAlpha = 0.0
+        openStartBgAlpha = preserveBg ? max(0.14, Double(backgroundAlpha)) : 0.14
+        if !preserveBg {
+            backgroundAlpha = 0.14
+            uiChromeAlpha = 0.14
             ripples.removeAll()
         }
 
@@ -230,17 +231,17 @@ public final class VitaPhysicsEngine {
             if var body = bodies[app.id] {
                 if wasInterruptingDismiss && body.initialized {
                     // Seamlessly reverse back into grid from live positions & alphas!
-                    body.enterAlpha = max(0.15, body.dismissAlpha)
+                    body.enterAlpha = max(0.18, body.dismissAlpha)
                     body.dismissAlpha = 1.0
                     body.dismissShadowAlpha = 1.0
                     body.dismissLabelAlpha = 1.0
                 } else {
-                    let startPos = center + fromCenter * 2.35
+                    let startPos = center + fromCenter * 2.05
                     body.pos = startPos
                     body.vel = .zero
                     body.prevVel = .zero
-                    body.scale = 2.55
-                    body.scaleVel = -2.2
+                    body.scale = 2.25
+                    body.scaleVel = -2.8
                     body.squash = 0.0
                     body.squashVel = 0.0
                     body.hoverGlow = 0.0
@@ -250,7 +251,7 @@ public final class VitaPhysicsEngine {
                     body.rotYVel = -radialDir.x * 0.9
                     body.rotZ = 0.0
                     body.rotZVel = 0.0
-                    body.enterAlpha = 0.0
+                    body.enterAlpha = 0.12
                     body.dismissAlpha = 1.0
                     body.dismissShadowAlpha = 1.0
                     body.dismissLabelAlpha = 1.0
@@ -784,16 +785,17 @@ public final class VitaPhysicsEngine {
             }
         }
 
-        // 2. Entrance / dismissal envelope (C² smootherstep for zero visual fade corners!)
+        // 2. Entrance (instant-response ease-out) / dismissal (C² smootherstep for zero visual fade corners)
         let dismissDuration = max(0.32, settings.backgroundFadeDuration * 0.86)
         if isOpening {
             openElapsed += dt * settings.enterSpeed
-            let fadeInDur = max(0.16, settings.backgroundFadeDuration * 0.62)
+            let fadeInDur = max(0.14, settings.backgroundFadeDuration * 0.45)
             let t = min(1.0, openElapsed / fadeInDur)
-            let blended = openStartBgAlpha + (1.0 - openStartBgAlpha) * smootherstep(0.0, 1.0, t)
+            let easeOut = 1.0 - pow(1.0 - t, 2.35)
+            let blended = openStartBgAlpha + (1.0 - openStartBgAlpha) * easeOut
             backgroundAlpha = Float(blended)
             uiChromeAlpha = backgroundAlpha
-            if openElapsed >= 1.15 {
+            if openElapsed >= 0.95 {
                 isOpening = false
                 backgroundAlpha = 1.0
                 uiChromeAlpha = 1.0
@@ -1124,15 +1126,15 @@ public final class VitaPhysicsEngine {
                 if isOpening {
                     let distFromCenter = simd_length(SIMD2<Double>(Double(geom.position.x), Double(geom.position.y)) - centerPt)
                     let maxDist = max(1.0, hypot(Double(viewportSize.width) * 0.45, Double(viewportSize.height) * 0.45))
-                    let staggerDelay = (distFromCenter / maxDist) * 0.12 / max(0.25, settings.enterSpeed)
+                    let staggerDelay = (distFromCenter / maxDist) * 0.05 / max(0.25, settings.enterSpeed)
 
                     if openElapsed >= staggerDelay {
                         target = baseTarget + SIMD2<Double>(floatX, floatY)
                         desiredScale = targetScale
-                        body.enterAlpha = min(1.0, body.enterAlpha + dt * 9.5 * settings.enterSpeed)
+                        body.enterAlpha = min(1.0, body.enterAlpha + dt * 15.0 * settings.enterSpeed)
                     } else {
                         target = body.pos
-                        desiredScale = 2.55
+                        desiredScale = 2.25
                         body.enterAlpha = 0.0
                     }
                 } else {

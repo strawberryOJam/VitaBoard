@@ -343,4 +343,37 @@ struct VitaBoardTests {
         #expect(!engine.isDismissing)
         #expect(engine.backgroundAlpha >= midAlpha - 0.01)
     }
+
+    @Test("App list cache roundtrips cleanly and entrance responds immediately on Frame 0")
+    @MainActor
+    func instantStartupCacheAndZeroDeadZoneEntrance() {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vitaboard-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let layoutURL = tmpDir.appendingPathComponent("layout.json")
+        let store = LayoutStore(fileURL: layoutURL)
+        #expect(store.loadCachedApps().isEmpty)
+
+        let cached = [
+            AppEntry(id: "com.apple.Safari", name: "Safari", bundlePath: "/Applications/Safari.app"),
+            AppEntry(id: "com.apple.Finder", name: "Finder", bundlePath: "/System/Library/CoreServices/Finder.app")
+        ]
+        store.saveCachedApps(cached)
+        #expect(store.loadCachedApps() == cached)
+
+        // Frame 0 of beginPresentation must show immediate visual response (zero perceived dead-zone)
+        let engine = VitaPhysicsEngine()
+        engine.setApps(cached)
+        let viewport = CGSize(width: 1920, height: 1080)
+        let settings = VitaSettingsSnapshot()
+        engine.beginPresentation(viewportSize: viewport, settings: settings)
+        #expect(engine.backgroundAlpha >= 0.14)
+
+        // Within ~100ms (6 frames at 60Hz), background should already exceed 65% opacity
+        for _ in 0..<6 {
+            engine.step(dt: 1.0 / 60.0, viewportSize: viewport, settings: settings)
+        }
+        #expect(engine.backgroundAlpha > 0.65)
+    }
 }

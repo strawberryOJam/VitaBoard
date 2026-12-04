@@ -296,9 +296,31 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
         view.clearDepth = 1.0
         view.layer?.isOpaque = false
         view.preferredFramesPerSecond = 120
-        view.isPaused = false
+        view.isPaused = true
         view.enableSetNeedsDisplay = false
         view.delegate = self
+    }
+
+    public func prewarmVisiblePage(apps: [AppEntry], viewportPoints: CGSize, backingScale: CGFloat) {
+        let snap = settings.data
+        let metrics = VitaGridMetrics(viewportSize: viewportPoints, settings: snap)
+        let pageCount = metrics.pattern.itemsPerPage
+        textureCache.prewarmIcons(
+            apps: apps,
+            priorityCount: pageCount,
+            autoBackdrop: snap.autoBackdropFill
+        )
+        if snap.showLabels {
+            let maxLabelW = max(120, metrics.colPitch * 0.92)
+            textureCache.prewarmLabels(
+                apps: apps,
+                priorityCount: pageCount,
+                fontSize: metrics.labelFontSize,
+                shadowStrength: CGFloat(snap.labelShadowStrength),
+                backingScale: backingScale,
+                maxWidth: maxLabelW
+            )
+        }
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -338,7 +360,8 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
             renderPassDescriptor: passDesc,
             viewportPoints: viewportPts,
             backingScale: scale,
-            settings: snap
+            settings: snap,
+            synchronousTextures: false
         )
 
         cmd.present(drawable)
@@ -408,7 +431,8 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
             renderPassDescriptor: pass,
             viewportPoints: viewportPoints,
             backingScale: backingScale,
-            settings: snap
+            settings: snap,
+            synchronousTextures: true
         )
 
         cmd.commit()
@@ -456,7 +480,8 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
         renderPassDescriptor: MTLRenderPassDescriptor,
         viewportPoints: CGSize,
         backingScale: CGFloat,
-        settings snap: VitaSettingsSnapshot
+        settings snap: VitaSettingsSnapshot,
+        synchronousTextures: Bool
     ) {
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             return
@@ -570,7 +595,11 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
 
         for (drawIdx, state) in renderStates.enumerated() {
             guard let app = appsByID[state.appID],
-                  let iconTex = textureCache.iconTexture(for: app, autoBackdrop: snap.autoBackdropFill) else {
+                  let iconTex = textureCache.iconTexture(
+                    for: app,
+                    autoBackdrop: snap.autoBackdropFill,
+                    synchronous: synchronousTextures
+                  ) else {
                 continue
             }
 
@@ -657,7 +686,8 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
                         fontSize: metrics.labelFontSize,
                         shadowStrength: CGFloat(snap.labelShadowStrength),
                         backingScale: backingScale,
-                        maxWidth: maxLabelW
+                        maxWidth: maxLabelW,
+                        synchronous: synchronousTextures
                       ) else {
                     continue
                 }

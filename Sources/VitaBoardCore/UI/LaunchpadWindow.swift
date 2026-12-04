@@ -19,6 +19,7 @@ public final class LaunchpadWindowController {
     public var shouldRestorePreviousAppFocus: (() -> Bool)?
 
     private var previousFrontmostApp: NSRunningApplication?
+    private var lastConfiguredScreenFrame: CGRect
 
     public init?(physics: VitaPhysicsEngine, settings: VitaSettings) {
         guard let renderer = VitaMetalRenderer(physics: physics, settings: settings) else {
@@ -30,6 +31,7 @@ public final class LaunchpadWindowController {
         self.renderer = renderer
 
         let initialFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        self.lastConfiguredScreenFrame = initialFrame
         self.launchpadView = LaunchpadView(
             frame: CGRect(origin: .zero, size: initialFrame.size),
             device: renderer.device,
@@ -80,7 +82,11 @@ public final class LaunchpadWindowController {
                 previousFrontmostApp = front
             }
             let targetScreen = screenContainingMouse() ?? NSScreen.main ?? NSScreen.screens.first
-            if let screen = targetScreen {
+            if let screen = targetScreen,
+               screen.frame != lastConfiguredScreenFrame || window.frame != screen.frame {
+                // Only touch window/view frames when moving to a different display or resolution,
+                // avoiding costly 4x MSAA Retina swapchain reallocation on every reopen.
+                lastConfiguredScreenFrame = screen.frame
                 window.setFrame(screen.frame, display: false)
                 launchpadView.frame = CGRect(origin: .zero, size: screen.frame.size)
             }
@@ -88,8 +94,15 @@ public final class LaunchpadWindowController {
         }
 
         isPresented = true
-        launchpadView.isPaused = false
         physics.beginPresentation(viewportSize: launchpadView.bounds.size, settings: settings.data)
+
+        if wasHidden {
+            // Put borderless overlay on-screen immediately and submit Frame 0 synchronously so there
+            // is zero CVDisplayLink spin-up latency or cooperative app-activation lag.
+            window.orderFrontRegardless()
+            launchpadView.draw()
+            launchpadView.isPaused = false
+        }
 
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)

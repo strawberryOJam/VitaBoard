@@ -14,6 +14,7 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var launchpadController: LaunchpadWindowController?
     private var settingsController: SettingsWindowController?
+    private var rescanTask: Task<Void, Never>?
 
     public override init() {
         super.init()
@@ -25,7 +26,7 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
         // Check for automated README asset export mode (`--export-readme <dir>`)
         if let readmeIdx = args.firstIndex(of: "--export-readme"), args.indices.contains(readmeIdx + 1) {
             let outDir = URL(fileURLWithPath: args[readmeIdx + 1], isDirectory: true)
-            reloadApplications(preserveOrder: false)
+            reloadApplicationsSync(preserveOrder: false)
             if let renderer = VitaMetalRenderer(physics: physics, settings: settings) {
                 ReadmeAssetExporter.exportAll(
                     to: outDir,
@@ -50,7 +51,13 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
         // Run as a sleek accessory/menu-bar Launchpad agent without cluttering the Dock
         NSApp.setActivationPolicy(.accessory)
 
-        reloadApplications(preserveOrder: true)
+        // 1. Instant cold-start app load from JSON cache (< 1ms) — full disk rescan runs off main thread!
+        let cachedApps = layoutStore.loadCachedApps()
+        if !cachedApps.isEmpty {
+            let saved = layoutStore.loadOrder()
+            let merged = layoutStore.mergeOrder(discovered: cachedApps, savedOrder: saved)
+            physics.setApps(merged)
+        }
 
         physics.onOrderChanged = { [weak self] updatedApps in
             self?.layoutStore.saveOrder(updatedApps.map(\.id))
@@ -60,10 +67,15 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
         }
         physics.onSoundEvent = { [weak self] effect in
             guard let self else { return }
-            self.soundEngine.isEnabled = self.settings.data.soundEffectsEnabled
-            self.soundEngine.volume = Float(self.settings.data.soundEffectsVolume)
-            self.soundEngine.play(effect)
+            self.soundEngine.play(
+                effect,
+                enabled: self.settings.data.soundEffectsEnabled,
+                volume: Float(self.settings.data.soundEffectsVolume)
+            )
         }
+
+        // 2. Warm up CoreAudio & synthesize PCM chimes asynchronously off main thread (0ms UI block!)
+        soundEngine.warmUpAsync(enabled: settings.data.soundEffectsEnabled)
 
         guard let controller = LaunchpadWindowController(physics: physics, settings: settings) else {
             NSLog("VitaBoard: Failed to initialize Metal Launchpad controller.")
@@ -72,24 +84,21 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
         }
         self.launchpadController = controller
 
-        let settingsCtrl = SettingsWindowController(
-            settings: settings,
-            onRescanApps: { [weak self] in self?.reloadApplications(preserveOrder: true) },
-            onSortAppsAZ: { [weak self] in self?.sortApplicationsAZ() },
-            onResetAppOrder: { [weak self] in self?.reloadApplications(preserveOrder: false) },
-            onQuit: { NSApp.terminate(nil) }
-        )
-        self.settingsController = settingsCtrl
+        // 3. Kick off parallel multi-core Page-0 icon & label texture pre-warming immediately!
+        if !physics.apps.isEmpty {
+            prewarmControllerTextures(controller)
+        }
 
+        // SettingsWindowController is lazily created only when user opens Settings (zero startup cost).
         controller.shouldRestorePreviousAppFocus = { [weak self] in
             self?.settingsController?.isVisible != true
         }
 
         controller.launchpadView.onRequestSettings = { [weak self] in
-            self?.settingsController?.show()
+            self?.ensureSettingsController().show()
         }
         controller.launchpadView.onRequestRescan = { [weak self] in
-            self?.reloadApplications(preserveOrder: true)
+            self?.reloadApplicationsAsync(preserveOrder: true, priority: .userInitiated)
         }
         controller.launchpadView.onRequestSortAZ = { [weak self] in
             self?.sortApplicationsAZ()
@@ -109,26 +118,84 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
         if !args.contains("--background") {
             controller.present()
         }
+
+        // 4. Refresh installed apps & update disk cache quietly off the main thread
+        reloadApplicationsAsync(preserveOrder: true, priority: cachedApps.isEmpty ? .userInitiated : .utility)
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        launchpadController?.present()
+        if launchpadController?.isPresented != true || physics.isDismissing {
+            launchpadController?.present()
+        }
         return true
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        rescanTask?.cancel()
         hotkeys.unregister()
     }
 
-    private func reloadApplications(preserveOrder: Bool) {
+    private func ensureSettingsController() -> SettingsWindowController {
+        if let existing = settingsController {
+            return existing
+        }
+        let ctrl = SettingsWindowController(
+            settings: settings,
+            onRescanApps: { [weak self] in self?.reloadApplicationsAsync(preserveOrder: true, priority: .userInitiated) },
+            onSortAppsAZ: { [weak self] in self?.sortApplicationsAZ() },
+            onResetAppOrder: { [weak self] in self?.reloadApplicationsAsync(preserveOrder: false, priority: .userInitiated) },
+            onQuit: { NSApp.terminate(nil) }
+        )
+        self.settingsController = ctrl
+        return ctrl
+    }
+
+    private func prewarmControllerTextures(_ controller: LaunchpadWindowController) {
+        let viewport = controller.launchpadView.bounds.size
+        let scale = controller.window.backingScaleFactor
+        controller.renderer.prewarmVisiblePage(apps: physics.apps, viewportPoints: viewport, backingScale: scale)
+    }
+
+    private func reloadApplicationsSync(preserveOrder: Bool) {
         let discovered = scanner.scanApplications()
+        layoutStore.saveCachedApps(discovered)
+        applyDiscoveredApps(discovered, preserveOrder: preserveOrder)
+    }
+
+    private func reloadApplicationsAsync(preserveOrder: Bool, priority: TaskPriority) {
+        rescanTask?.cancel()
+        let scanner = self.scanner
+        let store = self.layoutStore
+        rescanTask = Task { [weak self] in
+            let discovered = await Task.detached(priority: priority) {
+                let apps = scanner.scanApplications()
+                store.saveCachedApps(apps)
+                return apps
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.applyDiscoveredApps(discovered, preserveOrder: preserveOrder)
+        }
+    }
+
+    private func applyDiscoveredApps(_ discovered: [AppEntry], preserveOrder: Bool) {
+        let wasEmpty = physics.apps.isEmpty
+        let nextApps: [AppEntry]
         if preserveOrder {
             let saved = layoutStore.loadOrder()
-            let merged = layoutStore.mergeOrder(discovered: discovered, savedOrder: saved)
-            physics.setApps(merged)
+            nextApps = layoutStore.mergeOrder(discovered: discovered, savedOrder: saved)
         } else {
             layoutStore.saveOrder(discovered.map(\.id))
-            physics.setApps(discovered)
+            nextApps = discovered
+        }
+
+        if nextApps != physics.apps {
+            physics.setApps(nextApps)
+            if let controller = launchpadController {
+                prewarmControllerTextures(controller)
+                if wasEmpty && controller.isPresented && !physics.isDismissing {
+                    physics.beginPresentation(viewportSize: controller.launchpadView.bounds.size, settings: settings.data)
+                }
+            }
         }
     }
 
@@ -220,11 +287,11 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
         if launchpadController?.isPresented != true {
             launchpadController?.present()
         }
-        settingsController?.show()
+        ensureSettingsController().show()
     }
 
     @objc private func menuRescan() {
-        reloadApplications(preserveOrder: true)
+        reloadApplicationsAsync(preserveOrder: true, priority: .userInitiated)
     }
 
     @objc private func menuQuit() {
@@ -235,7 +302,7 @@ public final class VitaBoardAppDelegate: NSObject, NSApplicationDelegate {
 
     private func runOffscreenSnapshots(to dir: URL) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        reloadApplications(preserveOrder: false)
+        reloadApplicationsSync(preserveOrder: false)
 
         guard let renderer = VitaMetalRenderer(physics: physics, settings: settings) else {
             fputs("ERROR: Failed to initialize Metal renderer\n", stderr)

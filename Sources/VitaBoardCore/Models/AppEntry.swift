@@ -18,15 +18,18 @@ public struct AppEntry: Identifiable, Hashable, Codable, Sendable {
 
 public struct LayoutStore: Sendable {
     private let fileURL: URL
+    private let appsCacheURL: URL
 
     public init(fileURL: URL? = nil) {
         if let fileURL {
             self.fileURL = fileURL
+            self.appsCacheURL = fileURL.deletingLastPathComponent().appendingPathComponent("apps_cache.json")
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
             let dir = appSupport.appendingPathComponent("VitaBoard", isDirectory: true)
             self.fileURL = dir.appendingPathComponent("layout.json")
+            self.appsCacheURL = dir.appendingPathComponent("apps_cache.json")
         }
     }
 
@@ -43,6 +46,24 @@ public struct LayoutStore: Sendable {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(ids) {
             try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    /// Loads previously discovered apps in < 1ms so cold launch displays immediately
+    /// before the background disk rescan finishes.
+    public func loadCachedApps() -> [AppEntry] {
+        guard let data = try? Data(contentsOf: appsCacheURL),
+              let entries = try? JSONDecoder().decode([AppEntry].self, from: data) else {
+            return []
+        }
+        return entries
+    }
+
+    public func saveCachedApps(_ apps: [AppEntry]) {
+        let dir = appsCacheURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(apps) {
+            try? data.write(to: appsCacheURL, options: .atomic)
         }
     }
 

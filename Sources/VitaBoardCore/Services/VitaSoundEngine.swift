@@ -1,11 +1,10 @@
 @preconcurrency import AVFoundation
 import Foundation
 
-/// Procedurally synthesizes iconic PS Vita LiveArea-inspired crystalline water-drop & glass chimes
-/// using lightweight in-memory 48kHz PCM buffers (zero external audio files required).
-@MainActor
-public final class VitaSoundEngine {
-    public enum Effect: CaseIterable {
+/// Procedurally synthesizes PS Vita LiveArea-inspired crystalline water-drop & glass chimes
+/// completely off the main thread so audio HAL startup never stalls UI presentation.
+public final class VitaSoundEngine: @unchecked Sendable {
+    public enum Effect: CaseIterable, Sendable {
         case openBoard
         case hoverTick
         case pageTurn
@@ -16,72 +15,87 @@ public final class VitaSoundEngine {
         case dismissBoard
     }
 
+    private let audioQueue = DispatchQueue(label: "com.vitaboard.sound", qos: .userInitiated)
     private let engine = AVAudioEngine()
-    private let playerPool: [AVAudioPlayerNode]
+    private var playerPool: [AVAudioPlayerNode] = []
     private var nextPlayerIndex = 0
     private var buffers: [Effect: AVAudioPCMBuffer] = [:]
     private let format: AVAudioFormat
+    private var isInitialized = false
     private var isStarted = false
     private var lastHoverSoundTime: CFAbsoluteTime = 0
 
-    public var isEnabled: Bool = true
-    public var volume: Float = 0.45
-
     public init() {
-        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
-        self.format = fmt
+        self.format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+    }
 
-        // Small pool of concurrent player nodes so rapid hovers/flips overlap cleanly without clipping
+    /// Pre-synthesizes PCM buffers and warms up CoreAudio asynchronously in the background.
+    public func warmUpAsync(enabled: Bool) {
+        guard enabled else { return }
+        audioQueue.async { [weak self] in
+            self?.ensureGraphAndBuffersReady()
+            self?.ensureEngineStarted()
+        }
+    }
+
+    public func play(_ effect: Effect, enabled: Bool, volume: Float, pitchVariance: Float = 0.0) {
+        guard enabled && volume > 0.005 else { return }
+
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+
+            if effect == .hoverTick {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastHoverSoundTime < 0.055 { return }
+                self.lastHoverSoundTime = now
+            }
+
+            self.ensureGraphAndBuffersReady()
+            self.ensureEngineStarted()
+            guard self.isStarted, let buffer = self.buffers[effect], !self.playerPool.isEmpty else { return }
+
+            let player = self.playerPool[self.nextPlayerIndex]
+            self.nextPlayerIndex = (self.nextPlayerIndex + 1) % self.playerPool.count
+
+            let perEffectGain: Float = switch effect {
+            case .hoverTick: 0.24
+            case .pageTurn: 0.46
+            case .bubblePick: 0.48
+            case .bubbleDrop: 0.54
+            case .bubbleLaunch: 0.72
+            case .flyOutWhoosh: 0.52
+            case .openBoard: 0.58
+            case .dismissBoard: 0.42
+            }
+
+            player.volume = min(1.0, max(0.0, volume * perEffectGain * (1.0 + pitchVariance * 0.05)))
+            if player.isPlaying {
+                player.stop()
+            }
+            player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+            player.play()
+        }
+    }
+
+    private func ensureGraphAndBuffersReady() {
+        guard !isInitialized else { return }
+        isInitialized = true
+
         var nodes: [AVAudioPlayerNode] = []
         for _ in 0..<6 {
             let node = AVAudioPlayerNode()
             engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: fmt)
+            engine.connect(node, to: engine.mainMixerNode, format: format)
             nodes.append(node)
         }
-        self.playerPool = nodes
-
+        playerPool = nodes
         prebuildBuffers()
     }
 
-    public func play(_ effect: Effect, pitchVariance: Float = 0.0) {
-        guard isEnabled && volume > 0.005 else { return }
-
-        // Rate-limit subtle hover ticks so sweeping the cursor across rows sounds musical, never noisy
-        if effect == .hoverTick {
-            let now = CFAbsoluteTimeGetCurrent()
-            if now - lastHoverSoundTime < 0.055 { return }
-            lastHoverSoundTime = now
-        }
-
-        ensureStarted()
-        guard isStarted, let buffer = buffers[effect] else { return }
-
-        let player = playerPool[nextPlayerIndex]
-        nextPlayerIndex = (nextPlayerIndex + 1) % playerPool.count
-
-        let perEffectGain: Float = switch effect {
-        case .hoverTick: 0.24
-        case .pageTurn: 0.46
-        case .bubblePick: 0.48
-        case .bubbleDrop: 0.54
-        case .bubbleLaunch: 0.72
-        case .flyOutWhoosh: 0.52
-        case .openBoard: 0.58
-        case .dismissBoard: 0.42
-        }
-
-        player.volume = min(1.0, max(0.0, volume * perEffectGain * (1.0 + pitchVariance * 0.05)))
-        if player.isPlaying {
-            player.stop()
-        }
-        player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
-        player.play()
-    }
-
-    private func ensureStarted() {
+    private func ensureEngineStarted() {
         guard !isStarted else { return }
         do {
+            engine.prepare()
             try engine.start()
             isStarted = true
         } catch {
@@ -124,7 +138,7 @@ public final class VitaSoundEngine {
 
         buffers[.bubbleLaunch] = synthesizeCrystalChord(
             duration: 0.44,
-            freqs: [659.25, 987.77, 1318.5, 1975.5], // Bright E5-B5-E6-B6 Vita crystal pop!
+            freqs: [659.25, 987.77, 1318.5, 1975.5],
             glideUp: 1.18,
             decay: 7.5
         )
@@ -133,7 +147,7 @@ public final class VitaSoundEngine {
 
         buffers[.openBoard] = synthesizeCrystalChord(
             duration: 0.42,
-            freqs: [523.25, 659.25, 783.99, 1046.5], // Airy Cmaj7 LiveArea bloom
+            freqs: [523.25, 659.25, 783.99, 1046.5],
             glideUp: 1.03,
             decay: 6.8
         )
@@ -156,7 +170,6 @@ public final class VitaSoundEngine {
         return buf
     }
 
-    /// Classic PS Vita liquid bubble droplet: smooth upward/downward pitch glide + crystalline overtone.
     private func synthesizeDroplet(
         duration: Double,
         startFreq: Double,
@@ -193,7 +206,6 @@ public final class VitaSoundEngine {
         return buf
     }
 
-    /// Silky liquid page-turn shimmer with slight stereo sweep.
     private func synthesizeSilkSwipe(duration: Double) -> AVAudioPCMBuffer? {
         guard let buf = makeBuffer(duration: duration),
               let left = buf.floatChannelData?[0],
@@ -211,12 +223,10 @@ public final class VitaSoundEngine {
             let frac = t / duration
             let bell = sin(Double.pi * frac)
 
-            // Filtered silky air whisper
             seed = seed &* 1664525 &+ 1013904223
             let white = (Double(seed >> 16) / 32768.0) - 1.0
             noiseLP += (white - noiseLP) * 0.09
 
-            // Subtle watery harmonic sweep
             let fA = 440.0 + 360.0 * frac
             let fB = 660.0 + 520.0 * frac
             phaseA += (2.0 * Double.pi * fA) / sr
@@ -232,7 +242,6 @@ public final class VitaSoundEngine {
         return buf
     }
 
-    /// Shimmering staggered Vita glass chord (used on board open & app bubble tap-launch).
     private func synthesizeCrystalChord(
         duration: Double,
         freqs: [Double],
@@ -274,7 +283,6 @@ public final class VitaSoundEngine {
         return buf
     }
 
-    /// Soft airy zoom-burst whoosh when the bubble flies toward the viewer.
     private func synthesizeAiryBurst(duration: Double) -> AVAudioPCMBuffer? {
         guard let buf = makeBuffer(duration: duration),
               let left = buf.floatChannelData?[0],
