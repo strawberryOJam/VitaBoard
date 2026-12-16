@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/VitaBoard.app"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.0.1}"
 ARCH="$(uname -m)"
 VOL_NAME="VitaBoard"
 DMG_NAME="VitaBoard-${VERSION}-${ARCH}.dmg"

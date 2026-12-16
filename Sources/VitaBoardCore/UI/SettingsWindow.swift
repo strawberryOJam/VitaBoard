@@ -208,7 +208,7 @@ public struct VitaBoardSettingsView: View {
                     Text("VitaBoard")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text("v1.0")
+                    Text("v1.0.1")
                         .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
