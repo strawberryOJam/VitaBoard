@@ -232,22 +232,25 @@ public final class VitaMetalRenderer: NSObject, MTKViewDelegate {
            let lib = try? device.makeLibrary(URL: url) {
             return lib
         }
-        let candidateURLs: [URL?] = [
-            Bundle.module.url(forResource: "Shaders", withExtension: "metal"),
-            Bundle.main.url(forResource: "Shaders", withExtension: "metal")
-        ]
-        for case let url? in candidateURLs {
-            if let source = try? String(contentsOf: url, encoding: .utf8) {
-                let opts = MTLCompileOptions()
-                if #available(macOS 15.0, *) {
-                    opts.mathMode = .fast
-                }
-                if let lib = try? device.makeLibrary(source: source, options: opts) {
-                    return lib
-                }
-            }
+        // Check Bundle.main FIRST so standalone .app bundles never trigger SwiftPM's Bundle.module fatalError.
+        if let mainURL = Bundle.main.url(forResource: "Shaders", withExtension: "metal"),
+           let lib = compileShaderLibrary(from: mainURL, device: device) {
+            return lib
+        }
+        if let modURL = Bundle.module.url(forResource: "Shaders", withExtension: "metal"),
+           let lib = compileShaderLibrary(from: modURL, device: device) {
+            return lib
         }
         return nil
+    }
+
+    private static func compileShaderLibrary(from url: URL, device: MTLDevice) -> MTLLibrary? {
+        guard let source = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let opts = MTLCompileOptions()
+        if #available(macOS 15.0, *) {
+            opts.mathMode = .fast
+        }
+        return try? device.makeLibrary(source: source, options: opts)
     }
 
     private static func makePipeline(
