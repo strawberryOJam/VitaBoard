@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Metal
 import Testing
 @testable import VitaBoardCore
 
@@ -533,5 +534,35 @@ struct VitaBoardTests {
         #expect(ctrl.isVisible == true)
         closeBtn?.performClick(nil)
         #expect(ctrl.isVisible == false)
+    }
+
+    @Test("Cancelling and re-invoking prewarmIcons never orphans Page 0 on white placeholder textures")
+    @MainActor
+    func cancelledPrewarmNeverSticksOnPlaceholder() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else { return }
+
+        let cache = IconTextureCache(device: device, commandQueue: queue)
+        let page0 = [
+            AppEntry(id: "com.apple.Safari", name: "Safari", bundlePath: "/Applications/Safari.app"),
+            AppEntry(id: "com.apple.calculator", name: "Calculator", bundlePath: "/System/Applications/Calculator.app"),
+            AppEntry(id: "com.apple.Notes", name: "Notes", bundlePath: "/System/Applications/Notes.app")
+        ]
+
+        // Simulate cold-launch cache prewarm immediately cancelled by background rescan prewarm!
+        cache.prewarmIcons(apps: page0, priorityCount: 22, autoBackdrop: true)
+        cache.prewarmIcons(apps: page0, priorityCount: 22, autoBackdrop: true)
+
+        // Wait up to 2s for async batch decode to complete; every icon must resolve to a real 256x256 texture
+        var allResolved = false
+        for _ in 0..<40 {
+            try await Task.sleep(for: .milliseconds(50))
+            let textures = page0.compactMap { cache.iconTexture(for: $0, autoBackdrop: true, synchronous: false) }
+            if textures.count == page0.count && textures.allSatisfy({ $0.width == 256 && $0.height == 256 }) {
+                allResolved = true
+                break
+            }
+        }
+        #expect(allResolved)
     }
 }

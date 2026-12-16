@@ -36,6 +36,8 @@ public final class IconTextureCache {
     private var labelTextures: [String: LabelTextureEntry] = [:]
     private var inFlightIconIDs: Set<String> = []
     private var inFlightLabelIDs: Set<String> = []
+    private var prewarmOwnedIconIDs: Set<String> = []
+    private var prewarmOwnedLabelIDs: Set<String> = []
     private var prewarmIconTask: Task<Void, Never>?
     private var prewarmLabelTask: Task<Void, Never>?
 
@@ -78,6 +80,7 @@ public final class IconTextureCache {
         if autoBackdrop != cachedAutoBackdrop {
             cachedAutoBackdrop = autoBackdrop
             prewarmIconTask?.cancel()
+            prewarmOwnedIconIDs.removeAll()
             iconTextures.removeAll()
             inFlightIconIDs.removeAll()
         }
@@ -91,6 +94,7 @@ public final class IconTextureCache {
             cachedShadowStrength = shadowStrength
             cachedBackingScale = backingScale
             prewarmLabelTask?.cancel()
+            prewarmOwnedLabelIDs.removeAll()
             labelTextures.removeAll()
             inFlightLabelIDs.removeAll()
         }
@@ -105,6 +109,9 @@ public final class IconTextureCache {
     ) {
         invalidateIconsIfNeeded(autoBackdrop: autoBackdrop)
         prewarmIconTask?.cancel()
+        // Release any IDs owned by the cancelled prewarm task so they can NEVER be orphaned as white placeholders!
+        inFlightIconIDs.subtract(prewarmOwnedIconIDs)
+        prewarmOwnedIconIDs.removeAll()
 
         let missing = apps.filter { iconTextures[$0.id] == nil && !inFlightIconIDs.contains($0.id) }
         guard !missing.isEmpty else { return }
@@ -112,7 +119,10 @@ public final class IconTextureCache {
         let wave1 = Array(missing.prefix(priorityCount))
         let rest = Array(missing.dropFirst(priorityCount))
 
-        for app in wave1 { inFlightIconIDs.insert(app.id) }
+        for app in wave1 {
+            inFlightIconIDs.insert(app.id)
+            prewarmOwnedIconIDs.insert(app.id)
+        }
 
         prewarmIconTask = Task { [weak self] in
             guard let self else { return }
@@ -124,8 +134,16 @@ public final class IconTextureCache {
                 priority: .userInitiated,
                 maxConcurrency: 8
             )
+            // Always release inFlight IDs (even if cancelled or if an app failed to rasterize)
+            for app in wave1 {
+                self.inFlightIconIDs.remove(app.id)
+                self.prewarmOwnedIconIDs.remove(app.id)
+            }
+            // Still upload any icons that already finished decoding if autoBackdrop hasn't changed!
+            if autoBackdrop == self.cachedAutoBackdrop {
+                self.uploadBatch(wave1Payloads)
+            }
             guard !Task.isCancelled else { return }
-            self.uploadBatch(wave1Payloads)
 
             // Wait for the 120Hz entrance zoom-in animation to settle before warming offscreen pages
             // so GPU & CPU stay 100% dedicated to buttery frame pacing during open.
@@ -140,15 +158,24 @@ public final class IconTextureCache {
                 let slice = Array(rest[offset..<end]).filter { self.iconTextures[$0.id] == nil }
                 offset = end
                 guard !slice.isEmpty else { continue }
-                for app in slice { self.inFlightIconIDs.insert(app.id) }
+                for app in slice {
+                    self.inFlightIconIDs.insert(app.id)
+                    self.prewarmOwnedIconIDs.insert(app.id)
+                }
                 let batch = await Self.rasterizeBatchOffMain(
                     apps: slice,
                     autoBackdrop: autoBackdrop,
                     priority: .utility,
                     maxConcurrency: 3
                 )
+                for app in slice {
+                    self.inFlightIconIDs.remove(app.id)
+                    self.prewarmOwnedIconIDs.remove(app.id)
+                }
+                if autoBackdrop == self.cachedAutoBackdrop {
+                    self.uploadBatch(batch)
+                }
                 guard !Task.isCancelled else { return }
-                self.uploadBatch(batch)
             }
         }
     }
@@ -177,8 +204,11 @@ public final class IconTextureCache {
                 let payload = await Task.detached(priority: .userInitiated) {
                     Self.rasterizeIconPixels(appID: id, bundlePath: path, autoBackdrop: autoBackdrop)
                 }.value
-                guard let self, let payload else { return }
-                self.uploadBatch([payload])
+                guard let self else { return }
+                self.inFlightIconIDs.remove(id)
+                if let payload, autoBackdrop == self.cachedAutoBackdrop {
+                    self.uploadBatch([payload])
+                }
             }
         }
         return placeholderTexture
@@ -227,8 +257,14 @@ public final class IconTextureCache {
                         maxWidth: maxWidth
                     )
                 }.value
-                guard let self, let payload else { return }
-                self.uploadLabelBatch([payload])
+                guard let self else { return }
+                self.inFlightLabelIDs.remove(id)
+                if let payload,
+                   abs(fontSize - self.cachedFontSize) <= 0.1,
+                   abs(shadowStrength - self.cachedShadowStrength) <= 0.02,
+                   abs(backingScale - self.cachedBackingScale) <= 0.05 {
+                    self.uploadLabelBatch([payload])
+                }
             }
         }
         return nil
@@ -245,13 +281,18 @@ public final class IconTextureCache {
     ) {
         invalidateLabelsIfNeeded(fontSize: fontSize, shadowStrength: shadowStrength, backingScale: backingScale)
         prewarmLabelTask?.cancel()
+        inFlightLabelIDs.subtract(prewarmOwnedLabelIDs)
+        prewarmOwnedLabelIDs.removeAll()
 
         let missing = apps.filter { labelTextures[$0.id] == nil && !inFlightLabelIDs.contains($0.id) }
         guard !missing.isEmpty else { return }
 
         let wave1 = Array(missing.prefix(priorityCount))
         let rest = Array(missing.dropFirst(priorityCount))
-        for app in wave1 { inFlightLabelIDs.insert(app.id) }
+        for app in wave1 {
+            inFlightLabelIDs.insert(app.id)
+            prewarmOwnedLabelIDs.insert(app.id)
+        }
 
         prewarmLabelTask = Task { [weak self] in
             guard let self else { return }
@@ -265,8 +306,16 @@ public final class IconTextureCache {
                 priority: .userInitiated,
                 maxConcurrency: 8
             )
+            for app in wave1 {
+                self.inFlightLabelIDs.remove(app.id)
+                self.prewarmOwnedLabelIDs.remove(app.id)
+            }
+            if abs(fontSize - self.cachedFontSize) <= 0.1,
+               abs(shadowStrength - self.cachedShadowStrength) <= 0.02,
+               abs(backingScale - self.cachedBackingScale) <= 0.05 {
+                self.uploadLabelBatch(wave1Payloads)
+            }
             guard !Task.isCancelled else { return }
-            self.uploadLabelBatch(wave1Payloads)
 
             guard !rest.isEmpty else { return }
             try? await Task.sleep(for: .milliseconds(450))
@@ -278,7 +327,10 @@ public final class IconTextureCache {
                 let slice = Array(rest[offset..<end]).filter { self.labelTextures[$0.id] == nil }
                 offset = end
                 guard !slice.isEmpty else { continue }
-                for app in slice { self.inFlightLabelIDs.insert(app.id) }
+                for app in slice {
+                    self.inFlightLabelIDs.insert(app.id)
+                    self.prewarmOwnedLabelIDs.insert(app.id)
+                }
                 let batch = await Self.rasterizeLabelBatchOffMain(
                     apps: slice,
                     fontSize: fontSize,
@@ -288,8 +340,16 @@ public final class IconTextureCache {
                     priority: .utility,
                     maxConcurrency: 3
                 )
+                for app in slice {
+                    self.inFlightLabelIDs.remove(app.id)
+                    self.prewarmOwnedLabelIDs.remove(app.id)
+                }
+                if abs(fontSize - self.cachedFontSize) <= 0.1,
+                   abs(shadowStrength - self.cachedShadowStrength) <= 0.02,
+                   abs(backingScale - self.cachedBackingScale) <= 0.05 {
+                    self.uploadLabelBatch(batch)
+                }
                 guard !Task.isCancelled else { return }
-                self.uploadLabelBatch(batch)
             }
         }
     }
