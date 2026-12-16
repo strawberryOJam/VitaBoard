@@ -24,12 +24,17 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/VitaBoard"
 chmod +x "$MACOS_DIR/VitaBoard"
 
-echo "==> Compiling Metal shaders to default.metallib..."
+echo "==> Compiling Metal shaders..."
 AIR_FILE="$BUILD_DIR/Shaders.air"
-xcrun -sdk macosx metal -O2 -c "$ROOT_DIR/Sources/VitaBoardCore/Rendering/Shaders.metal" -o "$AIR_FILE"
-xcrun -sdk macosx metallib "$AIR_FILE" -o "$RESOURCES_DIR/default.metallib"
-rm -f "$AIR_FILE"
 cp "$ROOT_DIR/Sources/VitaBoardCore/Rendering/Shaders.metal" "$RESOURCES_DIR/Shaders.metal"
+if xcrun -sdk macosx metal -O2 -c "$ROOT_DIR/Sources/VitaBoardCore/Rendering/Shaders.metal" -o "$AIR_FILE" 2>/dev/null \
+   && xcrun -sdk macosx metallib "$AIR_FILE" -o "$RESOURCES_DIR/default.metallib" 2>/dev/null; then
+  rm -f "$AIR_FILE"
+  echo "    Precompiled default.metallib included."
+else
+  rm -f "$AIR_FILE" "$RESOURCES_DIR/default.metallib"
+  echo "    (Metal CLI toolchain not installed; bundled Shaders.metal for runtime GPU compilation.)"
+fi
 
 echo "==> Packaging VitaBoard AppIcon.icns..."
 ICONSET="$BUILD_DIR/AppIcon.iconset"
